@@ -21,10 +21,15 @@ with tempfile.TemporaryDirectory() as tmp:
                   "getStreamsToHost", "CFReadStreamCreateWithFTPURL", "getnameinfo", "send"]:
         (folder / "Dependency.swift").write_text(f"{token}()\n")
         verify(["bash", "scripts/check_no_network.sh", tmp], f"forbidden {token}")
-    (folder / "Dependency.swift").write_text(
-        'let bytes = try Data(contentsOf: URL(\n  string: "https://example.invalid")!)\n'
-    )
-    verify(["bash", "scripts/check_no_network.sh", tmp], "forbidden URL(")
+    for example, expected in [
+        ('let data = try Data(contentsOf: URL(\n  string: address)!)', "URL("),
+        ('let endpoint: URL = .init(string: address)!\nlet bytes = try Data(contentsOf: endpoint)', ".init("),
+        ('let address = "https://example.invalid"', "https:"),
+    ]:
+        (folder / "Dependency.swift").write_text(example)
+        verify(["bash", "scripts/check_no_network.sh", tmp], f"forbidden {expected}")
+    (folder / "Dependency.swift").write_text('let data = try Data(contentsOf: URL(fileURLWithPath: path))')
+    verify(["bash", "scripts/check_no_network.sh", tmp], "1 source files", success=True)
 
     ipa = folder / "test.ipa"
     command = [sys.executable, "scripts/check_ipa.py", str(ipa)]
