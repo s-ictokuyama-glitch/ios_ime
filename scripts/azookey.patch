@@ -1,0 +1,115 @@
+--- a/Sources/KanaKanjiConverterModule/DictionaryManagement/DataStructure/LOUDS.swift
++++ b/Sources/KanaKanjiConverterModule/DictionaryManagement/DataStructure/LOUDS.swift
+@@ -26,4 +26,9 @@
+     /// LOUDSのサイズが4GBまでは`UInt32`で十分
+     private let rankLarge: [UInt32]
++
++    var allocatedBytes: Int {
++        bits.capacity * MemoryLayout<UInt64>.stride
++            + (flatChar2nodeIndices.capacity + flatChar2nodeIndicesIndex.capacity + rankLarge.capacity) * MemoryLayout<UInt32>.stride
++    }
+ 
+     @inlinable init(bytes: [UInt64], nodeIndex2ID: [UInt8]) {
+--- a/Sources/KanaKanjiConverterModule/DictionaryManagement/DicdataStore.swift
++++ b/Sources/KanaKanjiConverterModule/DictionaryManagement/DicdataStore.swift
+@@ -21,7 +21,7 @@
+     private var mmValue: [PValue] = []
+ 
+-    private var loudses: [String: LOUDS] = [:]
++    let loudses = LOUDSCache()
+     private var loudstxts: [String: Data] = [:]
+-    private var importedLoudses: Set<String> = []
++    private var missing: Set<String> = []
+     private var charsID: [Character: UInt8] = [:]
+ 
+@@ -104,10 +104,10 @@
+     private func reloadMemory() {
+         self.loudses.removeValue(forKey: "memory")
+-        self.importedLoudses.remove("memory")
++        self.missing.remove("memory")
+     }
+ 
+     private func reloadUser() {
+         self.loudses.removeValue(forKey: "user")
+-        self.importedLoudses.remove("user")
++        self.missing.remove("user")
+     }
+ 
+@@ -174,7 +174,6 @@
+         }
+ 
+-        if self.importedLoudses.contains(query) {
+-            return self.loudses[query]
+-        }
++        if let hit = loudses[query] { return hit }
++        if missing.contains(query) { return nil }
+ 
+         // 一部のASCII文字は共通のエスケープ関数で処理する
+@@ -183,9 +182,7 @@
+         if let louds = LOUDS.load(identifier, dictionaryURL: self.dictionaryURL) {
+             self.loudses[query] = louds
+-            self.importedLoudses.insert(query)
+             return louds
+         } else {
+-            // このケースでもinsertは行う
+-            self.importedLoudses.insert(query)
++            missing.insert(query)
+             debug("Error: IDが「\(identifier) (query: \(query))」のloudsファイルの読み込みに失敗しました。IDに対する辞書データが存在しないことが想定される場合はこのエラーは深刻ではありませんが、そうでない場合は深刻なエラーの可能性があります。")
+             return nil
+--- a/Sources/CZenzBackend/backend.c
++++ b/Sources/CZenzBackend/backend.c
+@@ -12,5 +12,5 @@
+ #include "llama.h"
+ #include "ggml-backend.h"
+-#define AZK_ENTRY azk_neural_backend_v1
++#define AZK_ENTRY azk_linked_neural_backend_v1
+-#define AZK_REVISION "b4846"
++#include "BuildRevision.h"
+ #else
+@@ -33,5 +33,5 @@
+ #endif
+ 
+-#define AZK_BATCH_SIZE 512
++#define AZK_BATCH_SIZE 256
+ 
+ struct azk_context {
+@@ -115,5 +115,6 @@
+ static azk_context *create_context(azk_model *model, int32_t threads, bool recurrent_history, bool cpu_only) {
+     struct llama_context_params params = llama_context_default_params();
+-    params.n_ctx = 512;
++    params.n_ctx = 256;
++    params.n_seq_max = 2;
+     params.n_batch = AZK_BATCH_SIZE;
+     params.n_threads = threads;
+@@ -125,5 +125,5 @@
+     }
+     params.flash_attn = true;
+-    params.n_ubatch = 64;
++    params.n_ubatch = 32;
+     struct llama_context *llama = llama_init_from_model((struct llama_model *)model, params);
+     if (!llama) {
+@@ -138,4 +138,8 @@
+     context->batch = llama_batch_init(AZK_BATCH_SIZE, 0, 1);
+     return context;
++}
++
++void azk_set_abort(azk_context *context, bool (*cancelled)(void *)) {
++    llama_set_abort_callback(context->llama, cancelled, NULL);
+ }
+ 
+--- a/Sources/CZenzBackend/include/AZKNeuralBackend.h
++++ b/Sources/CZenzBackend/include/AZKNeuralBackend.h
+@@ -42,4 +42,5 @@
+ extern "C" {
+ #endif
++void azk_set_abort(azk_context *context, bool (*cancelled)(void *));
+ const azk_neural_api_v1 *azk_neural_backend_v1(void);
+ const azk_neural_api_v1 *azk_linked_neural_backend_v1(void);
+--- a/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/NeuralRuntime.swift
++++ b/Sources/KanaKanjiConverterModule/ConversionAlgorithms/Zenzai/Zenz/NeuralRuntime.swift
+@@ -69,4 +69,5 @@
+             throw ZenzError.couldNotLoadContext
+         }
++        azk_set_abort(context) { _ in Task.isCancelled }
+         return NeuralRuntimeContext(model: self, api: self.api, handle: context)
+     }

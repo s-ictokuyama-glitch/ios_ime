@@ -1,8 +1,9 @@
+import KanaKanjiConverterModule
 import UIKit
 
 @MainActor
 private struct InputDocument: KeyboardDocument {
-    unowned let owner: UIInputViewController
+    unowned let owner: KeyboardViewController
 
     var context: DocumentContext {
         let proxy = owner.textDocumentProxy
@@ -12,7 +13,7 @@ private struct InputDocument: KeyboardDocument {
 
     func mark(_ text: String) {
         let cursor = NSRange(location: text.utf16.count, length: 0)
-        owner.textDocumentProxy.setMarkedText(text, selectedRange: cursor)
+        owner.mark(text, cursor: cursor)
     }
 
     func commit() {
@@ -30,7 +31,18 @@ private struct InputDocument: KeyboardDocument {
 
 @MainActor
 final class KeyboardViewController: UIInputViewController {
+    private static var model = KeyboardModel.standard
+    private static let converter = OnDeviceConverter(
+        dictionary: Bundle.main.bundleURL.appendingPathComponent("Dictionary", isDirectory: true),
+        weight: KeyboardModel.standard.weight,
+        associations: Bundle.main.bundleURL.appendingPathComponent("Associations.bin")
+    )
+    private let settings = KeyboardSettings(frame: .zero)
+    private var modelChange: Task<Void, Never>?
     private let reading = UILabel()
+    private let choices = UIScrollView()
+    private let candidateRow = UIStackView()
+    private let convertButton = UIButton(type: .system)
     private let commitButton = UIButton(type: .system)
     private var documentID: UUID?
     private var session: KeyboardSession?
@@ -41,7 +53,30 @@ final class KeyboardViewController: UIInputViewController {
         view.backgroundColor = .secondarySystemBackground
         reading.font = .systemFont(ofSize: 17)
         reading.lineBreakMode = .byTruncatingHead
+        reading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         reading.accessibilityLabel = "未確定文字列"
+
+        choices.showsHorizontalScrollIndicator = false
+        choices.isHidden = true
+        candidateRow.spacing = 4
+        candidateRow.translatesAutoresizingMaskIntoConstraints = false
+        choices.addSubview(candidateRow)
+        let content = choices.contentLayoutGuide
+        NSLayoutConstraint.activate([
+            candidateRow.topAnchor.constraint(equalTo: content.topAnchor),
+            candidateRow.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            candidateRow.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            candidateRow.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            candidateRow.heightAnchor.constraint(equalTo: choices.frameLayoutGuide.heightAnchor)
+        ])
+        let gear = UIButton(type: .system)
+        gear.setImage(UIImage(systemName: "gearshape"), for: .normal)
+        gear.accessibilityLabel = "変換とメモリ使用量"
+        gear.addAction(UIAction { [weak self] _ in self?.settings.show(model: Self.model) }, for: .touchUpInside)
+        settings.onSelect = { [weak self] model in self?.changeModel(model) }
+        let convert = button("変換", key: .convert, control: convertButton)
+        let toolbar = UIStackView(arrangedSubviews: [reading, choices, convert, gear])
+        toolbar.spacing = 6
 
         let globe = UIButton(type: .system)
         globe.setImage(UIImage(systemName: "globe"), for: .normal)
@@ -73,17 +108,25 @@ final class KeyboardViewController: UIInputViewController {
             rows.addArrangedSubview(row)
         }
 
-        let keyboard = UIStackView(arrangedSubviews: [reading, rows])
+        let keyboard = UIStackView(arrangedSubviews: [toolbar, rows])
         keyboard.axis = .vertical
         keyboard.spacing = 4
         keyboard.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(keyboard)
+        settings.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(settings)
         let guide = view.safeAreaLayoutGuide
-        let height = view.heightAnchor.constraint(equalToConstant: 248)
+        let height = view.heightAnchor.constraint(equalToConstant: 266)
         height.priority = .defaultHigh
         NSLayoutConstraint.activate([
             height,
-            reading.heightAnchor.constraint(equalToConstant: 24),
+            toolbar.heightAnchor.constraint(equalToConstant: 42),
+            convert.widthAnchor.constraint(equalToConstant: 60),
+            gear.widthAnchor.constraint(equalToConstant: 44),
+            settings.topAnchor.constraint(equalTo: guide.topAnchor),
+            settings.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            settings.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            settings.bottomAnchor.constraint(equalTo: guide.bottomAnchor),
             keyboard.topAnchor.constraint(equalTo: guide.topAnchor, constant: 4),
             keyboard.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 6),
             keyboard.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -6),
@@ -124,8 +167,9 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        settings.hide()
         if documentID == textDocumentProxy.documentIdentifier {
-            session?.press(.commit)
+            press(.commit)
         }
         session = nil
         documentID = nil
@@ -136,7 +180,30 @@ final class KeyboardViewController: UIInputViewController {
         let id = textDocumentProxy.documentIdentifier
         guard documentID != id else { return }
         documentID = id
-        session = KeyboardSession(document: InputDocument(owner: self))
+        session = KeyboardSession(document: InputDocument(owner: self), converter: Self.converter)
+        session?.onChange = { [weak self] in self?.refresh() }
+        refresh()
+    }
+
+    fileprivate func mark(_ text: String, cursor: NSRange) {
+        let previous = sendingKey
+        sendingKey = true
+        textDocumentProxy.setMarkedText(text, selectedRange: cursor)
+        sendingKey = previous
+    }
+
+    private func changeModel(_ model: KeyboardModel) {
+        guard model != Self.model else { return }
+        Self.model = model
+        session?.revertToReading()
+        modelChange?.cancel()
+        modelChange = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            await Self.converter.useModel(at: model.weight)
+            guard !Task.isCancelled else { return }
+            self?.modelChange = nil
+            self?.refresh()
+        }
         refresh()
     }
 
@@ -150,10 +217,33 @@ final class KeyboardViewController: UIInputViewController {
 
     private func refresh() {
         let text = session?.reading ?? ""
-        reading.text = text
+        reading.text = session?.conversionFailed == true ? "変換できません　" + text : text
         reading.accessibilityValue = text
+        convertButton.isEnabled = !text.isEmpty && modelChange == nil
         commitButton.isEnabled = !text.isEmpty
         commitButton.backgroundColor = text.isEmpty ? .systemFill : .systemBlue
+        let candidates = session?.candidates ?? []
+        reading.isHidden = !candidates.isEmpty
+        choices.isHidden = candidates.isEmpty
+        for view in candidateRow.arrangedSubviews { view.removeFromSuperview() }
+        if session?.conversionFailed == true, !candidates.isEmpty {
+            let label = UILabel()
+            label.text = "一次変換のみ"
+            label.font = .systemFont(ofSize: 12)
+            candidateRow.addArrangedSubview(label)
+        }
+        let selected = session?.selectedCandidate ?? candidates.first
+        for candidate in candidates {
+            let control = button(candidate, key: .select(candidate))
+            control.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            if selected == candidate {
+                control.backgroundColor = .systemBlue
+                control.setTitleColor(.white, for: .normal)
+                control.accessibilityTraits.insert(.selected)
+            }
+            candidateRow.addArrangedSubview(control)
+        }
+        if session?.selectedCandidate == nil { choices.contentOffset = .zero }
     }
 
     private func button(_ title: String, key: KeyboardSession.Key, control: UIButton = UIButton(type: .system)) -> UIButton {

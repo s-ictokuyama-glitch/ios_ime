@@ -1,0 +1,161 @@
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -97,4 +97,5 @@
+     struct ggml_tensor * inp_engram_ids = nullptr;
+     uint32_t engram_bucket_mask[3] = {};
++    uint32_t engram_buckets_per_row[3] = {};
+     struct ggml_tensor * inp_embd;          // F32 [n_embd, n_batch]
+     struct ggml_tensor * inp_pos;           // I32 [n_batch]
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -113,6 +113,15 @@
+     }
+     for (int order = 0; order < 3; ++order) {
+-        ggml_backend_tensor_set(lctx.inp_engram[order], slots[order].data(), 0,
+-                                slots[order].size() * sizeof(int32_t));
++        auto & ids = slots[order];
++        const uint32_t buckets = lctx.engram_buckets_per_row[order];
++        if (buckets > 1) {
++            const size_t n = ids.size();
++            ids.resize(2 * n);
++            for (size_t i = 0; i < n; ++i) {
++                ids[n + i] = i * buckets + ids[i] % buckets;
++                ids[i] /= buckets;
++            }
++        }
++        ggml_backend_tensor_set(lctx.inp_engram[order], ids.data(), 0, ids.size() * sizeof(int32_t));
+     }
+ }
+--- a/src/llama.cpp
++++ b/src/llama.cpp
+@@ -1612,10 +1612,18 @@
+                     ggml_tensor * retrieved = nullptr;
+                     for (int order = 0; order < 3; ++order) {
+-                        auto * ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
++                        auto * table = layer.engram_tables[order];
++                        const int64_t width = order == 0 ? 32 : 16;
++                        const int64_t buckets = table->ne[0] / width;
++                        auto * ids = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, n_tokens, buckets > 1 ? 2 : 1);
+                         lctx.inp_engram[order] = ids;
+-                        lctx.engram_bucket_mask[order] = layer.engram_tables[order]->ne[1] - 1;
++                        lctx.engram_buckets_per_row[order] = buckets;
++                        lctx.engram_bucket_mask[order] = table->ne[1] * buckets - 1;
+                         ggml_set_input(ids);
+                         cb(ids, "engram_ids", -1);
+-                        auto * rows = ggml_get_rows(ctx0, layer.engram_tables[order], ids);
++                        auto * rows = ggml_get_rows(ctx0, table, ggml_view_1d(ctx0, ids, n_tokens, 0));
++                        if (buckets > 1) {
++                            auto * offsets = ggml_view_1d(ctx0, ids, n_tokens, ids->nb[1]);
++                            rows = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, rows, width, n_tokens * buckets), offsets);
++                        }
+                         retrieved = retrieved ? ggml_concat(ctx0, retrieved, rows, 0) : rows;
+                     }
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1576,6 +1576,9 @@
+                                     auto name = tn(names[order], "weight", i);
+                                     auto * meta = ml.get_tensor_meta(name.str().c_str());
+-                                    GGML_ASSERT(meta != nullptr && meta->ne[0] == widths[order]);
+-                                    layer.engram_tables[order] = create_tensor(name, { widths[order], meta->ne[1] }, 0);
++                                    if (!meta || (meta->type != GGML_TYPE_Q5_K && meta->ne[0] != widths[order])) {
++                                        throw std::runtime_error("missing or malformed Engram table");
++                                    }
++                                    const int64_t width = meta->type == GGML_TYPE_Q5_K ? ggml_blck_size(meta->type) : widths[order];
++                                    layer.engram_tables[order] = create_tensor(name, { width, meta->ne[1] }, 0);
+                                 }
+                                 layer.engram_query = create_tensor(tn(LLM_TENSOR_ENGRAM_QUERY, "weight", i), {n_embd, 32}, 0);
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -590,8 +590,65 @@
+     }
+ 
++    const bool compact_zenz = model.arch == LLM_ARCH_ZENZ_HC4 && ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M &&
++        !params->only_copy && !params->keep_split && !params->pure && !imatrix_data;
++    const auto duplicate_pair = [&](const ggml_tensor * packed, const std::string & name) {
++        const auto pos = name.find(".ffn_gate_up");
++        if (pos == std::string::npos) {
++            return false;
++        }
++        const auto suffix = name.substr(pos + strlen(".ffn_gate_up"));
++        if (suffix != ".weight" && suffix != "_exps.weight") {
++            return false;
++        }
++        const auto prefix = name.substr(0, pos);
++        auto * gate = ml.get_tensor_meta((prefix + ".ffn_gate" + suffix).c_str());
++        auto * up   = ml.get_tensor_meta((prefix + ".ffn_up" + suffix).c_str());
++        if (!gate || !up || !ggml_are_same_shape(gate, up) || packed->type != gate->type || up->type != gate->type ||
++            packed->ne[0] != gate->ne[0] || packed->ne[1] != 2 * gate->ne[1] || packed->ne[2] != gate->ne[2] ||
++            packed->ne[3] != 1 || gate->ne[3] != 1) {
++            return false;
++        }
++        const size_t size = gate->nb[2];
++        std::vector<uint8_t> data(ggml_nbytes(packed));
++        auto read = [&](ggml_tensor tensor, uint8_t * dst) {
++            tensor.data = dst;
++            ml.load_data_for(&tensor);
++        };
++        read(*packed, data.data());
++        std::vector<uint8_t> part(ggml_nbytes(gate));
++        for (int side = 0; side < 2; ++side) {
++            read(side ? *up : *gate, part.data());
++            for (int64_t i = 0; i < gate->ne[2]; ++i) {
++                if (memcmp(data.data() + (2 * i + side) * size, part.data() + i * size, size) != 0) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    };
++
+     // make a list of weights
+     std::vector<const llama_model_loader::llama_tensor_weight *> tensors;
+     tensors.reserve(ml.weights_map.size());
+     for (const auto & it : ml.weights_map) {
++        if (compact_zenz) {
++            auto * tensor = it.second.tensor;
++            const std::string name = ggml_get_name(tensor);
++            if (duplicate_pair(tensor, name)) {
++                continue;
++            }
++            // A Q5_K block packs 8 or 16 consecutive Engram buckets.
++            if (name.find(".engram_table") != std::string::npos && tensor->type != GGML_TYPE_Q5_K) {
++                const int width = name.find(".engram_table2.") != std::string::npos ? 32 : 16;
++                const int64_t block = ggml_blck_size(GGML_TYPE_Q5_K);
++                if (!ggml_is_matrix(tensor) || !ggml_is_contiguous(tensor) ||
++                    tensor->ne[0] != width || ggml_nelements(tensor) % block != 0) {
++                    throw std::runtime_error("invalid Engram table shape");
++                }
++                tensor->ne[1] = ggml_nelements(tensor) / block;
++                tensor->ne[0] = block;
++                tensor->nb[1] = ggml_row_size(tensor->type, block);
++            }
++        }
+         tensors.push_back(&it.second);
+     }
+@@ -728,5 +785,5 @@
+ 
+         LLAMA_LOG_INFO("[%4d/%4d] %36s - [%s], type = %6s, ",
+-               ++idx, ml.n_tensors,
++               ++idx, (int) tensors.size(),
+                ggml_get_name(tensor),
+                llama_format_tensor_shape(tensor).c_str(),
+@@ -768,5 +825,6 @@
+         quantize &= name.find(".hc_attn_router.weight") == std::string::npos;
+         quantize &= name.find(".hc_ffn_router.weight") == std::string::npos;
+-        quantize &= name.find(".engram_") == std::string::npos;
++        quantize &= name.find(".engram_") == std::string::npos ||
++            (compact_zenz && name.find(".engram_table") != std::string::npos && tensor->ne[0] == 256);
+ 
+         // do not quantize relative position bias (T5)
+@@ -788,6 +846,11 @@
+             }
+             if (params->output_tensor_type < GGML_TYPE_COUNT && strcmp(tensor->name, "output.weight") == 0) {
+                 new_type = params->output_tensor_type;
++            }
++
++            if (compact_zenz && name.find(".ffn_") != std::string::npos &&
++                name.find("_exps.") == std::string::npos) {
++                new_type = GGML_TYPE_Q8_0;
+             }
+ 
+             // If we've decided to quantize to the same type the tensor is already

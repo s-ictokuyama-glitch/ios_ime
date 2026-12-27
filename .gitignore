@@ -1,4 +1,9 @@
 .build/
+.assets/
+Engine/Vendor/
+Engine/Converter/Upstream
+Engine/Native/
+.bench/
 .audit/
 DerivedData/
 *.xcodeproj/

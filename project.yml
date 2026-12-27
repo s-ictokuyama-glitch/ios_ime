@@ -1,4 +1,7 @@
 name: PersonalIME
+packages:
+  Engine:
+    path: Engine
 options:
   deploymentTarget:
     iOS: "17.0"
@@ -30,14 +33,29 @@ targets:
   Keyboard:
     type: app-extension
     platform: iOS
+    dependencies:
+      - package: Engine
+        product: KanaKanjiConverterModule
     sources:
       - Keyboard
       - AzooKeyCore
+      - path: Engine/Vendor/dic/Dictionary
+        type: folder
+        buildPhase: resources
+      - path: .assets/Q5_K_M.gguf
+        buildPhase: resources
+      - path: .assets/Q8_0.gguf
+        buildPhase: resources
+      - path: .assets/Associations.bin
+        buildPhase: resources
+      - path: .assets/Notices.txt
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: jp.personalime.MainApp.Keyboard
         INFOPLIST_FILE: Keyboard/Info.plist
         APPLICATION_EXTENSION_API_ONLY: YES
+        LIBRARY_SEARCH_PATHS: '$(inherited) "$(PROJECT_DIR)/Engine/Native"'
         SKIP_INSTALL: YES
 schemes:
   MainApp:
