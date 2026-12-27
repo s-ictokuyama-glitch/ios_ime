@@ -105,10 +105,15 @@ private final class Document: KeyboardDocument {
     }
 
     func moveCursor(byUTF16Offset offset: Int) {
-        let source = (left + right) as NSString
-        let next = min(source.length, max(0, left.utf16.count + offset))
-        left = source.substring(to: next)
-        right = source.substring(from: next)
+        let text = left + right
+        let units = text.utf16
+        let next = min(units.count, max(0, left.utf16.count + offset))
+        guard let cursor = String.Index(units.index(units.startIndex, offsetBy: next), within: text) else {
+            Issue.record("移動先が文字の途中です。UTF-16 の移動量は \(offset)")
+            return
+        }
+        left = String(text[..<cursor])
+        right = String(text[cursor...])
     }
 
     func mark(_ text: String, cursor: Int) {
@@ -1045,6 +1050,81 @@ extension KeyboardSessionTests {
         session.press(.modify(nil))
         #expect(document.left == "左")
         #expect(document.marked == "か")
+    }
+
+    @Test func delayedUndoNotificationsKeepTheRestoredReadingButRejectAnExternalEdit() async {
+        for includesMark in [true, false] {
+            let document = Document()
+            let timer = ManualTimer()
+            let converter = Converter()
+            let session = KeyboardSession(document: document, converter: converter, timer: timer)
+            await convertKana(session)
+            session.press(.flick(FlickKey.japanese[3][1], .left))
+            #expect(document.left == "左仮名。")
+            document.pendingLeft = document.left
+            session.press(.modify(nil))
+            for next in ["左仮名", "左仮", includesMark ? "左かな" : "左"] {
+                session.documentWillChange()
+                document.pendingLeft = next
+                session.documentDidChange()
+                #expect(session.reading == "かな")
+                #expect(session.candidates.isEmpty)
+            }
+            timer.advance(400)
+            await session.waitForConversion()
+            #expect(await converter.requests.count == 1)
+            session.press(.flick(ka, nil))
+            #expect(document.marked == "かなか")
+            session.documentWillChange()
+            document.pendingLeft = "別の場所"
+            session.documentDidChange()
+            #expect(session.reading.isEmpty)
+        }
+    }
+
+    @Test func aNewDragUsesTheLastUnacknowledgedLocationAndCommit() {
+        for commitFirst in [false, true] {
+            let document = Document()
+            document.left = "甲👩🏽‍💻" + (commitFirst ? "" : "乙")
+            document.right = "丙"
+            document.pendingLeft = document.left
+            document.pendingRight = document.right
+            let session = KeyboardSession(document: document)
+            if commitFirst { session.press(.flick(ka, nil)) }
+            for _ in 0..<(commitFirst ? 1 : 2) {
+                session.beginTrackpad()
+                session.moveCursor(by: -1)
+                session.endTrackpad()
+            }
+            #expect(document.left == (commitFirst ? "甲👩🏽‍💻" : "甲"))
+            #expect(document.right == (commitFirst ? "か丙" : "👩🏽‍💻乙丙"))
+        }
+    }
+
+    @Test func digitsAndDeletionsAfterAnUnacknowledgedMoveKeepBothSides() async {
+        let document = Document()
+        document.left = "AB"
+        document.right = "CD"
+        document.pendingLeft = document.left
+        document.pendingRight = document.right
+        let timer = ManualTimer()
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        session.beginTrackpad()
+        session.moveCursor(by: -1)
+        session.endTrackpad()
+        session.press(.layout(.numbers))
+        session.press(.literal("7"))
+        session.press(.literal("8"))
+        session.press(.delete)
+        session.press(.layout(.kana))
+        document.pendingLeft = nil
+        document.pendingRight = nil
+        session.press(.flick(ka, nil))
+        timer.advance(180)
+        await session.waitForConversion()
+        #expect(await converter.requests.map(\.left) == ["A7"])
+        #expect(await converter.requests.map(\.right) == ["BCD"])
     }
 
     @Test func intermediateCursorNotificationsNeverReplaceTheFinalPosition() async {
