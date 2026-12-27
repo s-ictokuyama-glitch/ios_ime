@@ -18,6 +18,7 @@ Modified to store and load compact Engram tables.
 
 azooKey_dictionary_storage
 https://github.com/ensan-hcl/azooKey_dictionary_storage
+The reading index pairs selected dictionary entries with chiVe vector IDs.
 
 swift-tokenizers by Hugging Face and contributors
 https://github.com/ensan-hcl/swift-tokenizers

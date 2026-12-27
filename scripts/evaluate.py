@@ -41,14 +41,14 @@ def validate(row):
         raise ValueError(f"invalid conversion or measurement at {row['id']}")
 
 
-def convert(requests, weight=STANDARD, associations=True, binary=BINARY, replay=False, greedy=False, prefix=()):
+def convert(requests, weight=STANDARD, associations=True, binary=BINARY, replay=False, greedy=False, prefix=(), live=False):
     command = [*prefix, binary, DICTIONARY, weight]
     if associations:
         command.append(ASSOCIATIONS)
     if greedy:
         command.append("--greedy")
-    if replay:
-        command.append("--replay")
+    if live or replay:
+        command.append("--live" if live else "--replay")
     lines = "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in requests)
     run = subprocess.run(command, input=lines, encoding="utf-8", stdout=subprocess.PIPE, check=True)
     results = [json.loads(line) for line in run.stdout.splitlines()]

@@ -43,6 +43,8 @@ final class KeyboardSettings: UIView {
     private let current = UILabel()
     private let peak = UILabel()
     private let models = UISegmentedControl(items: KeyboardModel.allCases.map(\.title))
+    private let delayLabel = UILabel()
+    private let delay = UISlider()
     private let pages = UISegmentedControl(items: ["変換", "辞書", "保存と復元"])
     private let body = UIStackView()
     private let status = UILabel()
@@ -56,6 +58,7 @@ final class KeyboardSettings: UIView {
     private var available: Bool { storage == .available }
 
     var onSelect: ((KeyboardModel) -> Void)?
+    var onDelay: (() -> Void)?
     var onRestore: ((KeyboardSession) -> Void)?
 
     override init(frame: CGRect) {
@@ -78,6 +81,17 @@ final class KeyboardSettings: UIView {
             onSelect?(model)
             save("モデルを保存しました")
         }, for: .valueChanged)
+        delayLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .medium)
+        delay.accessibilityLabel = "遅延ライブ変換の待ち時間"
+        delay.minimumValue = 100
+        delay.maximumValue = 350
+        delay.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            updateDelayLabel()
+            if !delay.isTracking { applyDelay() }
+        }, for: .valueChanged)
+        delay.addAction(UIAction { [weak self] _ in self?.applyDelay() },
+                        for: [.touchUpInside, .touchUpOutside, .touchCancel])
         for label in [current, peak] {
             label.font = .monospacedDigitSystemFont(ofSize: 17, weight: .medium)
         }
@@ -161,9 +175,26 @@ final class KeyboardSettings: UIView {
             }
             if !fullAccess { note("コピーと復元にはフルアクセスが必要です。") }
         default:
-            for view in [models, current, peak] { body.addArrangedSubview(view) }
+            delay.value = Float(session.personal.delayMilliseconds)
+            delay.isEnabled = storage != .opening
+            updateDelayLabel()
+            for view in [models, delayLabel, delay, current, peak] { body.addArrangedSubview(view) }
             note("目標 42 MB 以下　警告 48 MB 以上")
         }
+    }
+
+    private func updateDelayLabel() {
+        let value = Int(delay.value.rounded())
+        delayLabel.text = "遅延ライブ変換　\(value) ms"
+        delay.accessibilityValue = "\(value) ミリ秒"
+    }
+
+    private func applyDelay() {
+        let value = Int(delay.value.rounded())
+        guard let session, value != session.personal.delayMilliseconds else { return }
+        session.setDelay(milliseconds: value)
+        onDelay?()
+        save("待ち時間を保存しました")
     }
 
     private func note(_ text: String) {

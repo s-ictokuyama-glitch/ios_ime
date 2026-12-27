@@ -34,6 +34,7 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
                     ("Q5_K_M.gguf", b"GGUF", 22_000_000, 26_000_000),
                     ("Q8_0.gguf", b"GGUF", 58_415_808, 58_415_808),
                     ("Associations.bin", b"IME1", 18_271_826, 18_271_826),
+                    ("FlickWords.bin", b"IME2", 2_549_482, 2_549_482),
                     ("Dictionary/louds/charID.chid", b"", 1, 10_000),
                     ("Notices.txt", b"", 1000, 500_000),
                 ]:

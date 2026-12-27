@@ -1,6 +1,12 @@
 import KanaKanjiConverterModule
 import UIKit
 
+private final class CandidateScrollView: UIScrollView {
+    override func touchesShouldCancel(in view: UIView) -> Bool {
+        view is UIButton || super.touchesShouldCancel(in: view)
+    }
+}
+
 @MainActor
 private struct InputDocument: KeyboardDocument {
     unowned let owner: KeyboardViewController
@@ -11,9 +17,8 @@ private struct InputDocument: KeyboardDocument {
                                right: proxy.documentContextAfterInput)
     }
 
-    func mark(_ text: String) {
-        let cursor = NSRange(location: text.utf16.count, length: 0)
-        owner.mark(text, cursor: cursor)
+    func mark(_ text: String, cursor: Int) {
+        owner.mark(text, cursor: NSRange(location: cursor, length: 0))
     }
 
     func commit() {
@@ -55,8 +60,9 @@ final class KeyboardViewController: UIInputViewController {
     private let settings = KeyboardSettings(frame: .zero)
     private var storageReady = false
     private var modelChange: Task<Void, Never>?
-    private let reading = UILabel()
-    private let choices = UIScrollView()
+    private var conversionReady: Bool { storageReady && modelChange == nil }
+    private let readingBar = ReadingBar()
+    private let choices = CandidateScrollView()
     private let candidateRow = UIStackView()
     private let convertButton = UIButton(type: .system)
     private let commitButton = UIButton(type: .system)
@@ -67,13 +73,9 @@ final class KeyboardViewController: UIInputViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .secondarySystemBackground
-        reading.font = .systemFont(ofSize: 17)
-        reading.lineBreakMode = .byTruncatingHead
-        reading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        reading.accessibilityLabel = "未確定文字列"
 
         choices.showsHorizontalScrollIndicator = false
-        choices.isHidden = true
+        choices.delaysContentTouches = false
         candidateRow.spacing = 4
         candidateRow.translatesAutoresizingMaskIntoConstraints = false
         choices.addSubview(candidateRow)
@@ -93,13 +95,14 @@ final class KeyboardViewController: UIInputViewController {
             settings.show(session: session, fullAccess: hasFullAccess)
         }, for: .touchUpInside)
         settings.onSelect = { [weak self] model in self?.changeModel(model) }
+        settings.onDelay = { [weak self] in self?.refresh() }
         settings.onRestore = { [weak self] source in
             guard let self else { return }
             if session !== source { session?.revertToReading() }
             changeModel(source.personal.model)
         }
         let convert = button("変換", key: .convert, control: convertButton)
-        let toolbar = UIStackView(arrangedSubviews: [reading, choices, convert, gear])
+        let toolbar = UIStackView(arrangedSubviews: [choices, convert, gear])
         toolbar.spacing = 6
 
         let globe = UIButton(type: .system)
@@ -132,7 +135,7 @@ final class KeyboardViewController: UIInputViewController {
             rows.addArrangedSubview(row)
         }
 
-        let keyboard = UIStackView(arrangedSubviews: [toolbar, rows])
+        let keyboard = UIStackView(arrangedSubviews: [readingBar.view, toolbar, rows])
         keyboard.axis = .vertical
         keyboard.spacing = 4
         keyboard.translatesAutoresizingMaskIntoConstraints = false
@@ -140,10 +143,11 @@ final class KeyboardViewController: UIInputViewController {
         settings.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(settings)
         let guide = view.safeAreaLayoutGuide
-        let height = view.heightAnchor.constraint(equalToConstant: 266)
+        let height = view.heightAnchor.constraint(equalToConstant: 296)
         height.priority = .defaultHigh
         NSLayoutConstraint.activate([
             height,
+            readingBar.view.heightAnchor.constraint(equalToConstant: 26),
             toolbar.heightAnchor.constraint(equalToConstant: 42),
             convert.widthAnchor.constraint(equalToConstant: 60),
             gear.widthAnchor.constraint(equalToConstant: 44),
@@ -166,6 +170,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self, let session else { return }
             storageReady = true
             if session.storageState == .available { changeModel(session.personal.model) }
+            session.setConversionEnabled(conversionReady)
             settings.render()
             refresh()
         }
@@ -217,6 +222,7 @@ final class KeyboardViewController: UIInputViewController {
         session?.detach()
         settings.hide()
         session = KeyboardSession(document: InputDocument(owner: self), converter: Self.converter, store: Self.storage)
+        session?.setConversionEnabled(conversionReady)
         session?.onChange = { [weak self] in self?.refresh() }
         refresh()
     }
@@ -232,14 +238,15 @@ final class KeyboardViewController: UIInputViewController {
         session?.useModel(model)
         guard model != Self.model else { refresh(); return }
         Self.model = model
-        session?.revertToReading()
+        session?.setConversionEnabled(false)
         modelChange?.cancel()
         modelChange = Task { [weak self] in
             guard !Task.isCancelled else { return }
             await Self.converter.useModel(at: model.weight)
-            guard !Task.isCancelled else { return }
-            self?.modelChange = nil
-            self?.refresh()
+            guard let self, !Task.isCancelled else { return }
+            modelChange = nil
+            session?.setConversionEnabled(conversionReady)
+            refresh()
         }
         refresh()
     }
@@ -254,14 +261,13 @@ final class KeyboardViewController: UIInputViewController {
 
     private func refresh() {
         let text = session?.reading ?? ""
-        reading.text = session?.conversionFailed == true ? "変換できません　" + text : text
-        reading.accessibilityValue = text
-        convertButton.isEnabled = !text.isEmpty && storageReady && modelChange == nil
+        readingBar.show(session)
+        convertButton.isEnabled = !text.isEmpty && conversionReady
         commitButton.isEnabled = !text.isEmpty
         commitButton.backgroundColor = text.isEmpty ? .systemFill : .systemBlue
         let candidates = session?.candidates ?? []
-        reading.isHidden = !candidates.isEmpty
-        choices.isHidden = candidates.isEmpty
+        if session?.pressedCandidate != nil { return }
+        if candidates.isEmpty, candidateRow.arrangedSubviews.isEmpty { return }
         for view in candidateRow.arrangedSubviews { view.removeFromSuperview() }
         if session?.conversionFailed == true, !candidates.isEmpty {
             let label = UILabel()
@@ -272,6 +278,9 @@ final class KeyboardViewController: UIInputViewController {
         let selected = session?.selectedCandidate ?? candidates.first
         for candidate in candidates {
             let control = button(candidate, key: .select(candidate))
+            control.addAction(UIAction { [weak session] _ in session?.beginCandidatePress(candidate) }, for: .touchDown)
+            control.addAction(UIAction { [weak session] _ in session?.cancelCandidatePress() },
+                              for: [.touchCancel, .touchUpOutside])
             control.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
             if selected == candidate {
                 control.backgroundColor = .systemBlue

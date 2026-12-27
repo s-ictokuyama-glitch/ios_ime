@@ -57,15 +57,15 @@ private actor Converter: KeyboardConverter {
     enum Failure: Error { case unavailable }
 
     private(set) var requests: [ConversionRequest] = []
-    private var interrupt: (@MainActor @Sendable () -> Void)?
+    private var interrupt: (cancels: Bool, run: @MainActor @Sendable () -> Void)?
     private let unavailable: Bool
 
     init(unavailable: Bool = false) {
         self.unavailable = unavailable
     }
 
-    func duringNextRefinement(_ action: @escaping @MainActor @Sendable () -> Void) {
-        interrupt = action
+    func duringNextRefinement(cancels: Bool = true, _ action: @escaping @MainActor @Sendable () -> Void) {
+        interrupt = (cancels, action)
     }
 
     func primary(_ reading: String) -> [String] {
@@ -77,8 +77,8 @@ private actor Converter: KeyboardConverter {
         if unavailable { throw Failure.unavailable }
         if let action = interrupt {
             interrupt = nil
-            await action()
-            #expect(Task.isCancelled)
+            await action.run()
+            #expect(Task.isCancelled == action.cancels)
         }
         return Inference(text: "仮名", promptTokens: 5, generatedTokens: 2,
                          forward: .zero, prefill: .zero, cachedBytes: 0)
@@ -93,7 +93,8 @@ private final class Document: KeyboardDocument {
     var text: String { left + marked + right }
     var context: DocumentContext { .init(left: left, selection: nil, right: right) }
 
-    func mark(_ text: String) {
+    func mark(_ text: String, cursor: Int) {
+        #expect(cursor == text.utf16.count)
         marked = text
     }
 
@@ -620,10 +621,339 @@ struct KeyboardSessionTests {
         let session = KeyboardSession(document: document, converter: Converter(unavailable: true))
         await convertKana(session)
         #expect(session.conversionFailed)
+        #expect(session.stage.rawValue == "一次")
         #expect(document.marked == "加奈")
         session.press(.select("香奈"))
         session.press(.commit)
         #expect(document.text == "左香奈右")
         #expect(!session.conversionFailed)
+    }
+}
+
+@MainActor
+private final class ManualTimer: ConversionTimer {
+    var onFire: (@MainActor () -> Void)?
+    private var now = 0
+    private var deadline: Int?
+
+    func arm(milliseconds: Int) { deadline = now + milliseconds }
+    func cancel() { deadline = nil }
+
+    func advance(_ milliseconds: Int) {
+        now += milliseconds
+        if let deadline, now >= deadline {
+            self.deadline = nil
+            onFire?()
+        }
+    }
+}
+
+private actor EmojiConverter: KeyboardConverter {
+    func primary(_ reading: String) -> [String] { ["🍣", "かな"] }
+
+    func refine(_ request: ConversionRequest) async throws -> Inference {
+        Inference(text: "候補👩🏽‍💻", promptTokens: 1, generatedTokens: 2,
+                  forward: .zero, prefill: .zero, cachedBytes: 0)
+    }
+}
+
+extension KeyboardSessionTests {
+    @Test func realDelayFiresOnceAfterTheLastStroke() async throws {
+        let converter = Converter()
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: converter)
+        session.setDelay(milliseconds: 100)
+        var stages: [ConversionStage] = []
+        var first: ContinuousClock.Instant?
+        session.onChange = { [weak session] in
+            if let session {
+                stages.append(session.stage)
+                if first == nil { first = .now }
+            }
+        }
+        for _ in 0..<2 {
+            first = nil
+            session.press(.flick(ka, nil))
+            let last = ContinuousClock.now
+            session.press(.flick(na, nil))
+            let end = last.advanced(by: .seconds(3))
+            while session.stage != .refined && ContinuousClock.now < end {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let observed = try #require(first)
+            #expect(last.duration(to: observed) >= .milliseconds(100))
+            #expect(document.marked == "仮名")
+            session.press(.commit)
+        }
+        #expect(stages == [.refining, .refined, .refining, .refined])
+        #expect(await converter.requests.map(\.reading) == ["かな", "かな"])
+    }
+
+    @Test func changingDelayRestartsWaitAndPreservesSelection() async {
+        let timer = ManualTimer()
+        let converter = Converter()
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        session.press(.flick(ka, nil))
+        timer.advance(90)
+        session.setDelay(milliseconds: 999)
+        timer.advance(349)
+        #expect(session.stage == .input)
+        #expect(session.personal.delayMilliseconds == 350)
+        timer.advance(1)
+        await session.waitForConversion()
+        session.press(.select("香奈"))
+        session.setDelay(milliseconds: 0)
+        timer.advance(100)
+        await session.waitForConversion()
+        #expect(session.personal.delayMilliseconds == 100)
+        #expect(document.marked == "香奈")
+        #expect(await converter.requests.count == 1)
+    }
+
+    @Test func cancelledResultCannotOverwriteANewerRequestWithTheSameReading() async {
+        let converter = Converter()
+        let timer = ManualTimer()
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        session.press(.flick(ka, nil))
+        await converter.duringNextRefinement {
+            session.press(.flick(na, nil))
+            session.press(.delete)
+        }
+        timer.advance(180)
+        await session.waitForConversion()
+        #expect(session.stage == .input)
+        #expect(document.marked == "か")
+        timer.advance(180)
+        await session.waitForConversion()
+        #expect(session.stage == .refined)
+        #expect(await converter.requests.map(\.reading) == ["か", "か"])
+    }
+
+    @Test(arguments: [true, false])
+    func pressingPrimaryPreservesItsPositionUntilRelease(select: Bool) async {
+        let converter = Converter()
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: converter)
+        await converter.duringNextRefinement(cancels: false) { session.beginCandidatePress("香奈") }
+        await convertKana(session)
+        #expect(session.candidates.first == "加奈")
+        #expect(document.marked == "加奈")
+        if select {
+            session.press(.select("香奈"))
+            #expect(document.marked == "香奈")
+            #expect(session.stage == .primary)
+        } else {
+            session.cancelCandidatePress()
+            #expect(document.marked == "仮名")
+            #expect(session.stage == .refined)
+        }
+        session.press(.commit)
+        #expect(document.left == (select ? "左香奈" : "左仮名"))
+        #expect(session.personal.corrections.count == (select ? 1 : 0))
+    }
+
+    @Test func heldResultIsDiscardedAfterTheNextStroke() async {
+        let converter = Converter()
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: converter)
+        await converter.duringNextRefinement(cancels: false) { session.beginCandidatePress("仮名") }
+        await convertKana(session)
+        session.press(.flick(wa, nil))
+        session.cancelCandidatePress()
+        #expect(session.stage == .input)
+        #expect(document.marked == "かなわ")
+    }
+
+    @Test func typingRestartsTheDelayAndDisplaysBothStages() async throws {
+        let timer = ManualTimer()
+        let converter = Converter()
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        var updates = [String]()
+        session.onChange = { [weak session] in
+            if let session { updates.append(session.stage.rawValue + document.marked) }
+        }
+        session.press(.flick(ka, nil))
+        timer.advance(179)
+        session.press(.flick(na, nil))
+        timer.advance(179)
+        #expect(session.stage.rawValue == "入力中")
+        #expect(document.marked == "かな")
+        #expect(await converter.requests.isEmpty)
+        timer.advance(1)
+        await session.waitForConversion()
+        #expect(updates == ["文脈…加奈", "文脈仮名"])
+        #expect(session.reading == "かな")
+        #expect(document.marked == "仮名")
+        session.press(.delete)
+        #expect(document.marked == "か")
+        #expect(session.stage == .input)
+        timer.advance(180)
+        await session.waitForConversion()
+        #expect(await converter.requests.map(\.reading) == ["かな", "か"])
+    }
+
+    @Test(arguments: [100, 350])
+    func delaySurvivesRestoreAndControlsNextConversion(milliseconds: Int) async throws {
+        let source = KeyboardSession(document: Document())
+        source.setDelay(milliseconds: milliseconds)
+        let timer = ManualTimer()
+        let session = KeyboardSession(document: Document(), converter: Converter(), timer: timer)
+        try await session.restore(source.backup())
+        session.press(.flick(ka, nil))
+        timer.advance(milliseconds - 1)
+        #expect(session.stage == .input)
+        timer.advance(1)
+        await session.waitForConversion()
+        #expect(session.stage == .refined)
+    }
+
+    @Test func startupAcceptsKeysAndDefersConversion() async {
+        let timer = ManualTimer()
+        let document = Document()
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        session.setConversionEnabled(false)
+        session.press(.flick(ka, nil))
+        timer.advance(351)
+        session.press(.convert)
+        await session.waitForConversion()
+        #expect(document.marked == "か")
+        #expect(await converter.requests.isEmpty)
+        session.setConversionEnabled(true)
+        timer.advance(180)
+        await session.waitForConversion()
+        #expect(document.marked == "仮名")
+        #expect(await converter.requests.count == 1)
+    }
+
+    @Test func failedRestoreResumesTheInterruptedDelay() async {
+        let timer = ManualTimer()
+        let converter = Converter()
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        session.press(.flick(ka, nil))
+        timer.advance(160)
+        await #expect(throws: (any Error).self) { try await session.restore(Data("{}".utf8)) }
+        timer.advance(179)
+        #expect(document.marked == "か")
+        timer.advance(1)
+        await session.waitForConversion()
+        #expect(await converter.requests.map(\.reading) == ["か"])
+        #expect(document.marked == "仮名")
+    }
+
+    @Test func newStrokeDuringRefinementCancelsAndKeepsReading() async {
+        let timer = ManualTimer()
+        let document = Document()
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        await converter.duringNextRefinement { session.press(.flick(na, nil)) }
+        session.press(.flick(ka, nil))
+        timer.advance(180)
+        await session.waitForConversion()
+        #expect(document.marked == "かな")
+        #expect(session.candidates.isEmpty)
+        #expect(session.stage == .input)
+        timer.advance(179)
+        #expect(document.marked == "かな")
+        timer.advance(1)
+        await session.waitForConversion()
+        #expect(document.marked == "仮名")
+        #expect(await converter.requests.map(\.reading) == ["か", "かな"])
+    }
+
+    @Test func changingDocumentOrDetachingStopsThePendingDelay() async {
+        let timer = ManualTimer()
+        let document = Document()
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        session.press(.flick(ka, nil))
+        session.documentWillChange()
+        document.left = "別"
+        document.mark("入力欄")
+        session.documentDidChange()
+        timer.advance(181)
+        await session.waitForConversion()
+        #expect(document.marked == "入力欄")
+        session.press(.flick(na, nil))
+        session.detach()
+        timer.advance(181)
+        await session.waitForConversion()
+        #expect(await converter.requests.isEmpty)
+    }
+
+    @Test func explicitBoundaryBypassesTheDelayOnlyOnce() async {
+        let timer = ManualTimer()
+        let converter = Converter()
+        let session = KeyboardSession(document: Document(), converter: converter, timer: timer)
+        session.press(.flick(ka, nil))
+        session.press(.flick(FlickKey.japanese[2][1], .right))
+        await session.waitForConversion()
+        #expect(await converter.requests.last?.reading == "か」")
+        timer.advance(200)
+        await session.waitForConversion()
+        #expect(await converter.requests.count == 1)
+    }
+
+    @Test func punctuationCommitsTheVisibleTextAndFeedsTheNextContext() async {
+        let key = FlickKey.japanese[3][1]
+        let cases: [(FlickDirection?, String)] = [(nil, "、"), (.left, "。"), (.top, "？"), (.right, "！")]
+        for (direction, symbol) in cases {
+            let document = Document()
+            let timer = ManualTimer()
+            let converter = Converter()
+            let session = KeyboardSession(document: document, converter: converter, timer: timer)
+            session.press(.flick(key, direction))
+            session.press(.flick(ka, nil))
+            session.press(.flick(key, direction))
+            timer.advance(200)
+            #expect(await converter.requests.isEmpty)
+            #expect(document.text == "左" + symbol + "か" + symbol + "右")
+            #expect(session.reading.isEmpty)
+            await convertKana(session)
+            session.press(.flick(key, direction))
+            #expect(document.marked.isEmpty)
+            #expect(document.left.hasSuffix("仮名" + symbol))
+            await convertKana(session)
+            session.press(.select("香奈"))
+            session.press(.flick(key, direction))
+            #expect(session.personal.corrections.last?.surface == "香奈")
+            await convertKana(session)
+            let requests = await converter.requests
+            #expect(requests.map(\.left) == ["左\(symbol)か\(symbol)", "左\(symbol)か\(symbol)仮名\(symbol)",
+                                             "左\(symbol)か\(symbol)仮名\(symbol)香奈\(symbol)"])
+            #expect(requests.last?.right == "右")
+        }
+    }
+
+    @Test func punctuationDuringRefinementCommitsPrimaryOnlyOnce() async {
+        let document = Document()
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter)
+        await converter.duringNextRefinement { session.press(.flick(FlickKey.japanese[3][1], .left)) }
+        await convertKana(session)
+        #expect(document.marked.isEmpty)
+        #expect(document.text == "左加奈。右")
+        #expect(session.personal.unigrams == ["加奈": 1])
+        #expect(session.stage == .input)
+    }
+
+    @Test func emojiNeedsAnExplicitChoiceAtEitherStage() async throws {
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: EmojiConverter())
+        try session.register(reading: "かな", surface: "1️⃣")
+        var shown = [String]()
+        session.onChange = { shown.append(document.marked) }
+        await convertKana(session)
+        #expect(shown == ["かな", "かな"])
+        #expect(session.candidates.contains("候補👩🏽‍💻"))
+        #expect(session.candidates.contains("🍣"))
+        #expect(session.candidates.contains("1️⃣"))
+        session.press(.select("🍣"))
+        session.press(.commit)
+        #expect(document.text == "左🍣右")
     }
 }

@@ -20,6 +20,9 @@ struct ResultRow: Encodable {
     let id: String
     let candidates: [String]
     let modelText: String
+    let correctedReading: String?
+    let highlightedReading: String?
+    let correctionOffset: Int?
     let primary: String
     let primaryNS: Int64
     let contextNS: Int64
@@ -32,10 +35,14 @@ struct ResultRow: Encodable {
     let commitNS: Int64?
 
     init(id: String, primary: String, candidates: [String], result: Inference,
-         first: Duration, display: Duration, strokes: [Duration]? = nil, commit: Duration? = nil) {
+         first: Duration, display: Duration, strokes: [Duration]? = nil, commit: Duration? = nil,
+         highlightedReading: String? = nil) {
         self.id = id
         self.candidates = candidates
         modelText = result.modelText
+        correctedReading = result.correction?.reading
+        self.highlightedReading = highlightedReading
+        correctionOffset = result.correction?.utf16Offset
         self.primary = primary
         primaryNS = first.ns
         contextNS = display.ns
@@ -56,14 +63,15 @@ extension Duration {
 @main
 enum CLI {
     @MainActor
-    static func measure(_ input: Input, converter: OnDeviceConverter, replay: Bool) async throws -> ResultRow {
+    static func measure(_ input: Input, converter: OnDeviceConverter, replay: Bool, live: Bool) async throws -> ResultRow {
         var request = input.request
         guard !request.reading.isEmpty else { fail("empty reading") }
         #if os(Linux)
         if replay {
-            let run = try await SessionReplay(request, using: converter)
+            let run = try await SessionReplay(request, using: converter, live: live)
             return ResultRow(id: input.id, primary: run.primary, candidates: run.candidates, result: run.result,
-                             first: run.first, display: run.display, strokes: run.strokes, commit: run.commit)
+                             first: run.first, display: run.display, strokes: run.strokes, commit: run.commit,
+                             highlightedReading: run.highlightedReading)
         }
         #else
         if replay { fail("--replay requires Linux") }
@@ -81,11 +89,12 @@ enum CLI {
 
     static func main() async {
         var args = CommandLine.arguments
-        let replay = args.last == "--replay"
+        let live = args.last == "--live"
+        let replay = live || args.last == "--replay"
         if replay { args.removeLast() }
         let greedy = args.last == "--greedy"
         if greedy { args.removeLast() }
-        guard (3...4).contains(args.count) else { fail("ime-bench DICTIONARY MODEL.gguf [Associations.bin] [--greedy] [--replay] < requests.jsonl") }
+        guard (3...4).contains(args.count) else { fail("ime-bench DICTIONARY MODEL.gguf [Associations.bin] [--greedy] [--replay|--live] < requests.jsonl") }
         let directory = URL(fileURLWithPath: args[1], isDirectory: true)
         guard FileManager.default.isReadableFile(atPath: directory.appendingPathComponent("louds/charID.chid").path),
               FileManager.default.isReadableFile(atPath: args[2]) else { fail("missing dictionary or model") }
@@ -104,7 +113,7 @@ enum CLI {
         while let line = readLine() {
             do {
                 let input = try decoder.decode(Input.self, from: Data(line.utf8))
-                let row = try await measure(input, converter: converter, replay: replay)
+                let row = try await measure(input, converter: converter, replay: replay, live: live)
                 print(String(decoding: try encoder.encode(row), as: UTF8.self))
                 count += 1
             } catch { fail("line \(count + 1) \(error)") }

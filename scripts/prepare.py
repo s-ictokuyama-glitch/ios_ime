@@ -9,6 +9,7 @@ from pathlib import Path
 
 from assets import CACHE, ROOT, SOURCES, VENDOR, digest, fetch
 from associations import build as build_associations
+from flick_words import build as build_flick_words
 
 ENGINE = ROOT / "Engine"
 NATIVE = ENGINE / "Native"
@@ -105,6 +106,7 @@ def main():
             fetch(name)
     high = fetch("Q8_0.gguf")
     build_associations()
+    build_flick_words()
     host = build("host", args.jobs)
     quantize(host / "bin/llama-quantize", high, CACHE / "Q5_K_M.gguf", "Q5_K_M")
     archive(build("ios", args.jobs) if args.ios else host)

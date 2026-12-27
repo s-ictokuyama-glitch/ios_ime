@@ -64,6 +64,53 @@ def check_context(weight):
     print(weight.name, "context, correction records and session replay passed")
 
 
+def check_flicks():
+    changes = [
+        ("はす", "駅前の停留所で待つ路線", "ばす", 0, "バス"),
+        ("ひあの", "クラシック音楽の演奏、鍵盤を弾く", "ぴあの", 0, "ピアノ"),
+        ("きよう", "昨日の翌日は", "きょう", 1, "今日"),
+        ("がつこう", "小学生が通う", "がっこう", 1, "学校"),
+        ("しやしん", "一眼レフカメラで撮った", "しゃしん", 1, "写真"),
+        ("ししん", "一眼レフカメラで撮った", "しゃしん", 1, "写真"),
+        ("きようはいいてんきですね", "昨日の翌日は", "きょうはいいてんきですね", 1, "今日はいい天気ですね"),
+        ("えきまでのはす", "停留所で待つ路線", "えきまでのばす", 5, "駅までのバス"),
+        ("てんしははれ", "雪や雨の予報と明日の", "てんきははれ", 2, "天気は晴れ"),
+        ("わたしはひあのをひく", "クラシック音楽の演奏、鍵盤を弾く", "わたしはぴあのをひく", 4, "私はピアノを弾く"),
+        ("ねか", "動物の犬と", "ねこ", 1, "猫"),
+        ("てんか", "雪や雨の予報と明日の", "てんき", 2, "天気"),
+    ]
+    inputs = [{"id": str(i), "reading": r, "left": left} for i, (r, left, *_) in enumerate(changes)]
+    for row, (reading, _, fixed, offset, surface) in zip(convert(inputs), changes, strict=True):
+        if (row.get("correctedReading") != fixed or row.get("correctionOffset") != offset
+                or row["candidates"][0] != surface or reading not in row["candidates"]):
+            raise ValueError(f"wrong flick correction: {row}")
+    keep = [
+        {"id": "unknown", "reading": "きよう"},
+        {"id": "strong", "reading": "かんこう", "left": "旅行や名所巡りを楽しむ"},
+        {"id": "weak", "reading": "かいき", "left": "社長と役員による定例"},
+        {"id": "bench", "reading": "こうえんのべんち", "left": "天気がよいので"},
+        {"id": "choice", "reading": "きよう", "left": "昨日の翌日は",
+         "corrections": [{"reading": "きよう", "surface": "起用"}]},
+    ]
+    for row in convert(keep):
+        if "correctedReading" in row or "correctionOffset" in row:
+            raise ValueError(f"unexpected flick correction: {row}")
+    persimmon, = convert([{"id": "fruit", "reading": "かき", "left": "秋に赤く実る果物の"}], live=True)
+    if (persimmon["candidates"][0] != "柿" or "correctedReading" in persimmon
+            or "correctionOffset" in persimmon):
+        raise ValueError(f"wrong reading for a matching surface: {persimmon}")
+    live = inputs[:3] + [inputs[5]] + inputs[-3:]
+    for row in convert(live, live=True):
+        reading, _, fixed, offset, surface = changes[int(row["id"])]
+        highlighted = reading[:offset] + "│" + reading[offset:] if len(fixed) > len(reading) else reading
+        if (row["primaryNS"] < 180_000_000 or row["commitNS"] < row["contextNS"]
+                or row.get("highlightedReading") != highlighted
+                or row["candidates"][0] != surface or row.get("correctedReading") != fixed
+                or row.get("correctionOffset") != offset or len(row["strokesNS"]) != len(reading)):
+            raise ValueError(f"live conversion or reading display failed: {row}")
+    print(len(changes), "corrected readings and", len(keep) + 1, "unchanged readings passed")
+
+
 def check_scores():
     mck, ajimee = datasets()
     sample = mck[::20]
@@ -82,6 +129,7 @@ def check_scores():
 if __name__ == "__main__":
     for model in (STANDARD, CACHE / "Q8_0.gguf", CACHE / "v3.2.gguf"):
         check_context(model)
+    check_flicks()
     long_reading = "あ" * 54
     row, = convert([{"id": "long", "reading": long_reading}], replay=True)
     if len(row["strokesNS"]) != len(long_reading) or row["commitNS"] < row["contextNS"]:
