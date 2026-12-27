@@ -4,7 +4,9 @@
 
 ## iPhone で試す
 
-1. [Unsigned PersonalIME](https://github.com/s-ictokuyama-glitch/ios_ime/actions/workflows/build-ipa.yml) の成功した実行から、成果物 **PersonalIME** をダウンロードします。ZIP を展開し、`PersonalIME.ipa` を iPhone に転送します。
+1. このリポジトリに書き込み権限のあるアカウントで GitHub にログインします。[Unsigned PersonalIME](https://github.com/s-ictokuyama-glitch/ios_ime/actions/workflows/build-ipa.yml) で成功した実行の **Summary** を開きます。
+   - iPhone では Safari で未公開リリースのリンクを開き、**Assets** の `PersonalIME.ipa` を「ファイル」に保存します。
+   - Windows では認証済みの GitHub CLI で **Summary** の `gh release download` コマンドを実行します。取得した `PersonalIME.ipa` を iPhone に転送します。
 2. SideStore または AltStore でファイルを選び、`Keyboard` 拡張を残して署名・インストールします。アプリと拡張で 2 App ID を使います。
 3. **設定 → 一般 → キーボード → キーボード → 新しいキーボードを追加** で **PersonalIME** を追加します。追加した項目を開き、フルアクセスを許可します。
 4. **PersonalIME** の試し入力欄で地球儀キーを長押しし、**PersonalIME** に切り替えます。「か」「な」をタップし、**確定** を押します。確定した「かな」の後ろに「か」の左フリックで「き」が入ることを確認します。

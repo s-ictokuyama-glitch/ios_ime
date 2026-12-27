@@ -1,9 +1,10 @@
 name: Unsigned PersonalIME
 on: workflow_dispatch
-permissions:
-  contents: read
 jobs:
   archive:
+    if: github.event_name == 'workflow_dispatch' && github.event.repository.private
+    permissions:
+      contents: write
     runs-on: macos-15
     timeout-minutes: 30
     env:
@@ -39,9 +40,14 @@ jobs:
           ditto DerivedData/Build/Products/Release-iphoneos/MainApp.app Payload/MainApp.app
           ditto -c -k --keepParent --norsrc Payload PersonalIME.ipa
           python3 scripts/check_ipa.py PersonalIME.ipa
-      - uses: actions/upload-artifact@v7
-        with:
-          name: PersonalIME
-          path: PersonalIME.ipa
-          if-no-files-found: error
-          compression-level: 0
+      - name: Save the inspected IPA in a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="ipa-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          url=$(gh release create "$tag" PersonalIME.ipa --repo "$GITHUB_REPOSITORY" \
+            --draft --target "$GITHUB_SHA" --title "$tag" --notes "Unsigned PersonalIME at $GITHUB_SHA")
+          {
+            printf '[未公開リリース %s](%s) の **Assets** から `PersonalIME.ipa` を取得できます。\n\n' "$tag" "$url"
+            printf '`gh release download %s --repo %s --pattern PersonalIME.ipa`\n' "$tag" "$GITHUB_REPOSITORY"
+          } >> "$GITHUB_STEP_SUMMARY"
