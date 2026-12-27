@@ -1,0 +1,21 @@
+name: Linux CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check offline sources and distribution guards
+        run: |
+          bash scripts/check_no_network.sh
+          python3 scripts/check_guards.py
+      - name: Check Swift syntax and run keyboard sessions
+        run: |
+          swift --version
+          swiftc -frontend -parse Keyboard/*.swift MainApp/*.swift
+          swift test -c release

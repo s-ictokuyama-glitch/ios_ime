@@ -1,6 +1,30 @@
-# 個人用 iOS 日本語 IME（設計・実装計画リポジトリ）
+# 個人用 iOS 日本語 IME
 
 自分の iPhone（8GB RAM 世代）専用に設計した、完全オンデバイス・文脈考慮型の日本語入力キーボードプロジェクトです。
+
+## iPhone で試す
+
+1. [Unsigned PersonalIME](https://github.com/s-ictokuyama-glitch/ios_ime/actions/workflows/build-ipa.yml) の成功した実行から、成果物 **PersonalIME** をダウンロードします。ZIP を展開し、`PersonalIME.ipa` を iPhone に転送します。
+2. SideStore または AltStore でファイルを選び、`Keyboard` 拡張を残して署名・インストールします。アプリと拡張で 2 App ID を使います。
+3. **設定 → 一般 → キーボード → キーボード → 新しいキーボードを追加** で **PersonalIME** を追加します。追加した項目を開き、フルアクセスを許可します。
+4. **PersonalIME** の試し入力欄で地球儀キーを長押しし、**PersonalIME** に切り替えます。「か」「な」をタップし、**確定** を押します。確定した「かな」の後ろに「か」の左フリックで「き」が入ることを確認します。
+
+## Linux で検証する
+
+Swift 6.1 以上と Python 3 を使います。プッシュと PR では Linux CI が次の検証を実行します。
+
+```sh
+bash scripts/check_no_network.sh
+python3 scripts/check_guards.py
+swiftc -frontend -parse Keyboard/*.swift MainApp/*.swift
+swift test -c release
+```
+
+外部通信の静的検査はソース内の禁止 API 参照を検出します。配布物は `python3 scripts/check_ipa.py PersonalIME.ipa` で確認できます。新しいビルドが必要なときだけ `gh workflow run build-ipa.yml --ref main` を実行します。
+
+## 取り込んだコード
+
+[azooKey の e5c31f1](https://github.com/azooKey/azooKey/tree/e5c31f1ea17f5c01da19995b7828dc894fbadc29) から `FlickDirection`、`FlickJapaneseCustard` のかな配列、拡張の `Info.plist` を取り込み、個人用に変更しました。[MIT ライセンス](LICENSE.azooKey) をアプリにも同梱します。
 
 ## ドキュメント一覧
 
