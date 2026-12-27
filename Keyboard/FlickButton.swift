@@ -39,7 +39,7 @@ final class FlickButton: UIControl {
     }
 
     override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-        label.text = key.text(for: direction(touch))
+        label.text = key.text(for: direction(touch)) ?? key.center
         return true
     }
 
