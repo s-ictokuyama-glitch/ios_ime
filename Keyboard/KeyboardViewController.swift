@@ -31,6 +31,21 @@ private struct InputDocument: KeyboardDocument {
 
 @MainActor
 final class KeyboardViewController: UIInputViewController {
+    private static let storage = PersonalStore(waitForStorage: true)
+    private static let startup = Task {
+        let (shared, local) = await Task.detached {
+            let manager = FileManager.default
+            let base = "group.jp.personalime.MainApp"
+            let groups = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] ?? []
+            let identifiers = groups.filter { $0.hasPrefix(base + ".") } + [base]
+            let shared = identifiers.lazy.compactMap { manager.containerURL(forSecurityApplicationGroupIdentifier: $0) }.first
+            let local = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+            return (shared.map { FileStorage(directory: $0.appendingPathComponent("PersonalIME")) },
+                    FileStorage(directory: local.appendingPathComponent("PersonalIME")))
+        }.value
+        try await storage.open(shared: shared, local: local)
+    }
     private static var model = KeyboardModel.standard
     private static let converter = OnDeviceConverter(
         dictionary: Bundle.main.bundleURL.appendingPathComponent("Dictionary", isDirectory: true),
@@ -38,6 +53,7 @@ final class KeyboardViewController: UIInputViewController {
         associations: Bundle.main.bundleURL.appendingPathComponent("Associations.bin")
     )
     private let settings = KeyboardSettings(frame: .zero)
+    private var storageReady = false
     private var modelChange: Task<Void, Never>?
     private let reading = UILabel()
     private let choices = UIScrollView()
@@ -71,9 +87,17 @@ final class KeyboardViewController: UIInputViewController {
         ])
         let gear = UIButton(type: .system)
         gear.setImage(UIImage(systemName: "gearshape"), for: .normal)
-        gear.accessibilityLabel = "変換とメモリ使用量"
-        gear.addAction(UIAction { [weak self] _ in self?.settings.show(model: Self.model) }, for: .touchUpInside)
+        gear.accessibilityLabel = "キーボード設定"
+        gear.addAction(UIAction { [weak self] _ in
+            guard let self, let session else { return }
+            settings.show(session: session, fullAccess: hasFullAccess)
+        }, for: .touchUpInside)
         settings.onSelect = { [weak self] model in self?.changeModel(model) }
+        settings.onRestore = { [weak self] source in
+            guard let self else { return }
+            if session !== source { session?.revertToReading() }
+            changeModel(source.personal.model)
+        }
         let convert = button("変換", key: .convert, control: convertButton)
         let toolbar = UIStackView(arrangedSubviews: [reading, choices, convert, gear])
         toolbar.spacing = 6
@@ -137,6 +161,14 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         updateDocument()
+        Task { [weak self] in
+            _ = await Self.startup.result
+            guard let self, let session else { return }
+            storageReady = true
+            if session.storageState == .available { changeModel(session.personal.model) }
+            settings.render()
+            refresh()
+        }
     }
 
     override func textWillChange(_ textInput: (any UITextInput)?) {
@@ -171,6 +203,8 @@ final class KeyboardViewController: UIInputViewController {
         if documentID == textDocumentProxy.documentIdentifier {
             press(.commit)
         }
+        Task { try? await Self.storage.flush() }
+        session?.detach()
         session = nil
         documentID = nil
         super.viewWillDisappear(animated)
@@ -180,7 +214,9 @@ final class KeyboardViewController: UIInputViewController {
         let id = textDocumentProxy.documentIdentifier
         guard documentID != id else { return }
         documentID = id
-        session = KeyboardSession(document: InputDocument(owner: self), converter: Self.converter)
+        session?.detach()
+        settings.hide()
+        session = KeyboardSession(document: InputDocument(owner: self), converter: Self.converter, store: Self.storage)
         session?.onChange = { [weak self] in self?.refresh() }
         refresh()
     }
@@ -193,7 +229,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func changeModel(_ model: KeyboardModel) {
-        guard model != Self.model else { return }
+        session?.useModel(model)
+        guard model != Self.model else { refresh(); return }
         Self.model = model
         session?.revertToReading()
         modelChange?.cancel()
@@ -219,7 +256,7 @@ final class KeyboardViewController: UIInputViewController {
         let text = session?.reading ?? ""
         reading.text = session?.conversionFailed == true ? "変換できません　" + text : text
         reading.accessibilityValue = text
-        convertButton.isEnabled = !text.isEmpty && modelChange == nil
+        convertButton.isEnabled = !text.isEmpty && storageReady && modelChange == nil
         commitButton.isEnabled = !text.isEmpty
         commitButton.backgroundColor = text.isEmpty ? .systemFill : .systemBlue
         let candidates = session?.candidates ?? []

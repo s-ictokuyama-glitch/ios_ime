@@ -1,6 +1,57 @@
+import Foundation
 import KanaKanjiConverterModule
 import Testing
 @testable import AzooKeyCore
+
+private final class MemoryStorage: StorageContainer, @unchecked Sendable {
+    enum Failure: Error { case unavailable }
+    private let lock = NSLock()
+    private var bytes: Data?
+    private var checks = 0
+    private var saves = 0
+    private var denied: Bool
+    private var beforeWrite: (@Sendable () -> Void)?
+
+    init(_ bytes: Data? = nil, denied: Bool = false) {
+        self.bytes = bytes
+        self.denied = denied
+    }
+
+    var probes: Int { lock.withLock { checks } }
+    var writes: Int { lock.withLock { saves } }
+
+    func allowWrites(_ allow: Bool) {
+        lock.withLock { denied = !allow }
+    }
+
+    func onNextWrite(_ action: @escaping @Sendable () -> Void) {
+        lock.withLock { beforeWrite = action }
+    }
+
+    func probe() throws {
+        try lock.withLock {
+            checks += 1
+            if denied { throw Failure.unavailable }
+        }
+    }
+
+    func read() -> Data? {
+        lock.withLock { bytes }
+    }
+
+    func write(_ bytes: Data) throws {
+        let action = lock.withLock {
+            defer { beforeWrite = nil }
+            return beforeWrite
+        }
+        action?()
+        try lock.withLock {
+            if denied { throw Failure.unavailable }
+            self.bytes = bytes
+            saves += 1
+        }
+    }
+}
 
 private actor Converter: KeyboardConverter {
     enum Failure: Error { case unavailable }
@@ -151,6 +202,322 @@ struct KeyboardSessionTests {
         session.press(.flick(na, nil))
         session.press(.convert)
         await session.waitForConversion()
+    }
+
+    @Test func writableGroupIsSelectedOnceAcrossDocuments() async throws {
+        let shared = MemoryStorage()
+        let local = MemoryStorage()
+        let store = PersonalStore()
+        let first = KeyboardSession(document: Document(), store: store)
+        try await first.openStorage(shared: shared, local: local)
+        first.useModel(.highPrecision)
+        try first.register(reading: "かな", surface: "佳奈")
+        let next = KeyboardSession(document: Document(), converter: Converter(), store: store)
+        try await next.openStorage(shared: shared, local: local)
+        await convertKana(next)
+        #expect(next.candidates == ["仮名", "佳奈", "加奈", "香奈", "かな"])
+        next.press(.select("佳奈"))
+        next.press(.commit)
+        try await next.flush()
+        #expect(shared.probes == 1)
+        #expect(local.probes == 0)
+        #expect(local.read() == nil)
+        let restarted = KeyboardSession(document: Document())
+        try await restarted.openStorage(shared: shared, local: local)
+        #expect(restarted.location == .shared)
+        #expect(restarted.personal == first.personal)
+        #expect(restarted.personal.unigrams == ["佳奈": 1])
+    }
+
+    @Test(arguments: [false, true])
+    func unavailableGroupKeepsPersonalDataAfterRestartAndRestore(missing: Bool) async throws {
+        let shared = missing ? nil : MemoryStorage(denied: true)
+        let local = MemoryStorage()
+        let original = KeyboardSession(document: Document(), converter: Converter())
+        try await original.openStorage(shared: shared, local: local)
+        #expect(original.location == .local)
+        original.useModel(.highPrecision)
+        try original.register(reading: "かな", surface: "佳奈")
+        try original.register(reading: "かな", surface: "香菜")
+        try original.unregister(reading: "かな", surface: "香菜")
+        await convertKana(original)
+        original.press(.select("佳奈"))
+        original.press(.commit)
+        let bytes = try await original.backup()
+        try await original.flush()
+        #expect((shared?.probes ?? 0) == (missing ? 0 : 1))
+        #expect(local.probes == 1)
+        let data = original.personal
+        #expect(data.model == .highPrecision)
+        #expect(data.dictionary == ["かな": ["佳奈"]])
+        #expect(data.corrections == [Correction(reading: "かな", surface: "佳奈")])
+        #expect(data.unigrams == ["佳奈": 1])
+
+        let restarted = KeyboardSession(document: Document())
+        try await restarted.openStorage(shared: nil, local: local)
+        #expect(restarted.personal == data)
+        let clean = MemoryStorage()
+        let imported = KeyboardSession(document: Document())
+        try await imported.openStorage(shared: nil, local: clean)
+        try await imported.restore(bytes)
+        #expect(imported.personal == data)
+        let converter = Converter()
+        let restored = KeyboardSession(document: Document(), converter: converter)
+        try await restored.openStorage(shared: nil, local: clean)
+        #expect(restored.personal == data)
+        await convertKana(restored)
+        #expect(await converter.requests.last?.corrections == data.corrections)
+        #expect(restored.candidates.contains("佳奈"))
+    }
+
+    @Test func invalidRestorePreservesCurrentAndStoredData() async throws {
+        let local = MemoryStorage()
+        let session = KeyboardSession(document: Document())
+        try await session.openStorage(shared: nil, local: local)
+        try session.register(reading: "かな", surface: "佳奈")
+        try await session.flush()
+        let before = session.personal
+        let saved = local.read()
+        let valid = try await session.backup()
+        let fields = try #require(JSONSerialization.jsonObject(with: valid) as? [String: Any])
+        #expect(fields["version"] as? Int == 1)
+        var invalid = [Data("{".utf8), Data("{}".utf8), Data([0xff]), Data(count: PersonalData.maxJSONBytes + 1)]
+        let text = String(decoding: valid, as: UTF8.self)
+        let trailing = String(text.dropLast()) + ", \n}"
+        let repeated = #"{"\u0076ersion":1,"version":2,"# + text.dropFirst()
+        invalid.append(Data(trailing.utf8))
+        invalid.append(Data(repeated.utf8))
+        for malformed in [#""\q""#, "1e", "01"] {
+            let extra = String(text.dropLast()) + #","extra":"# + malformed + "}"
+            invalid.append(Data(extra.utf8))
+        }
+        for (key, value) in ["version": 99, "delayMilliseconds": 99, "model": -1,
+                             "unigrams": ["佳奈": -1], "dictionary": ["かな": [""]]] as [String: Any] {
+            var bad = fields
+            bad[key] = value
+            invalid.append(try JSONSerialization.data(withJSONObject: bad))
+        }
+        for bytes in invalid {
+            await #expect(throws: (any Error).self) { try await session.restore(bytes) }
+            #expect(session.personal == before)
+            #expect(local.read() == saved)
+        }
+    }
+
+    @Test func backupAcceptsFormattingAndEscapedPunctuation() async throws {
+        let source = KeyboardSession(document: Document())
+        try source.register(reading: "かな", surface: "名,]} \"\\\":仮名")
+        let object = try JSONSerialization.jsonObject(with: await source.backup())
+        let pretty = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+        let restored = KeyboardSession(document: Document())
+        try await restored.restore(pretty)
+        #expect(restored.personal == source.personal)
+    }
+
+    @Test func saturatedStatisticsStillAllowCorrections() async throws {
+        let session = KeyboardSession(document: Document(), converter: Converter())
+        let backup = try await session.backup()
+        var fields = try #require(JSONSerialization.jsonObject(with: backup) as? [String: Any])
+        fields["conversionCount"] = Int.max
+        try await session.restore(JSONSerialization.data(withJSONObject: fields))
+        await convertKana(session)
+        session.press(.select("香奈"))
+        session.press(.commit)
+        #expect(session.personal.corrections.last?.surface == "香奈")
+        #expect(session.personal.conversionCount == Int.max)
+        let next = KeyboardSession(document: Document())
+        try await next.restore(session.backup())
+        #expect(next.personal == session.personal)
+    }
+
+    @Test func failedWriteIsRetriedAndCannotReplaceGoodData() async throws {
+        let disk = MemoryStorage()
+        let session = KeyboardSession(document: Document())
+        try await session.openStorage(shared: nil, local: disk)
+        let empty = try await session.backup()
+        session.useModel(.highPrecision)
+        try await session.flush()
+        let saved = disk.read()
+        disk.allowWrites(false)
+        await #expect(throws: (any Error).self) { try await session.restore(empty) }
+        #expect(session.personal.model == .highPrecision)
+        try session.register(reading: "かな", surface: "佳奈")
+        await #expect(throws: (any Error).self) { try await session.flush() }
+        #expect(session.saveFailed)
+        #expect(disk.read() == saved)
+        disk.allowWrites(true)
+        try await session.flush()
+        #expect(!session.saveFailed)
+        let next = KeyboardSession(document: Document())
+        try await next.openStorage(shared: nil, local: disk)
+        #expect(next.personal == session.personal)
+    }
+
+    @Test func changesDuringRestoreReachTheNextLaunch() async throws {
+        let original = KeyboardSession(document: Document())
+        try original.register(reading: "かな", surface: "佳奈")
+        let backup = try await original.backup()
+        let local = MemoryStorage()
+        let session = KeyboardSession(document: Document())
+        try await session.openStorage(shared: nil, local: local)
+        local.onNextWrite {
+            let edited = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                session.useModel(.highPrecision)
+                #expect(throws: (any Error).self) { try session.register(reading: "かな", surface: "佳奈") }
+                edited.signal()
+            }
+            #expect(edited.wait(timeout: .now() + 3) == .success)
+        }
+        try await session.restore(backup)
+        try await session.flush()
+        #expect(session.personal.model == .highPrecision)
+        #expect(session.personal.dictionary == ["かな": ["佳奈"]])
+        let next = KeyboardSession(document: Document())
+        try await next.openStorage(shared: nil, local: local)
+        #expect(next.personal == session.personal)
+    }
+
+    @Test func damagedDataRequiresExplicitRecovery() async throws {
+        let source = KeyboardSession(document: Document())
+        try source.register(reading: "かな", surface: "香奈")
+        let backup = try await source.backup()
+        let local = MemoryStorage(Data("{".utf8))
+        let store = PersonalStore(waitForStorage: true)
+        let session = KeyboardSession(document: Document(), store: store)
+        #expect(session.storageState == .opening)
+        await #expect(throws: (any Error).self) { try await session.openStorage(shared: nil, local: local) }
+        #expect(session.storageState == .unavailable)
+        try await session.restore(backup)
+        #expect(!session.saveFailed)
+        #expect(session.storageState == .available)
+        local.allowWrites(false)
+        try session.register(reading: "かな", surface: "佳奈")
+        await #expect(throws: (any Error).self) { try await session.flush() }
+        let next = KeyboardSession(document: Document(), store: store)
+        try await next.openStorage(shared: nil, local: local)
+        #expect(next.storageState == .available)
+        #expect(next.saveFailed)
+        local.allowWrites(true)
+        try next.unregister(reading: "かな", surface: "佳奈")
+        try await next.flush()
+        #expect(!next.saveFailed)
+        #expect(local.probes == 1)
+        let restarted = KeyboardSession(document: Document())
+        try await restarted.openStorage(shared: nil, local: local)
+        #expect(restarted.personal == source.personal)
+    }
+
+    @Test func restoreCannotWriteBackIntoADifferentDocument() async throws {
+        let document = Document()
+        let session = KeyboardSession(document: document)
+        let local = MemoryStorage()
+        try await session.openStorage(shared: nil, local: local)
+        let backup = try await session.backup()
+        session.press(.flick(ka, nil))
+        local.onNextWrite {
+            let moved = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                session.detach()
+                document.mark("別の入力欄")
+                moved.signal()
+            }
+            #expect(moved.wait(timeout: .now() + 3) == .success)
+        }
+        try await session.restore(backup)
+        #expect(document.marked == "別の入力欄")
+    }
+
+    @Test func noWritesForRawInputAndOneForABurstOfChanges() async throws {
+        let local = MemoryStorage()
+        let session = KeyboardSession(document: Document())
+        try await session.openStorage(shared: nil, local: local)
+        for _ in 0..<32 { session.press(.flick(ka, nil)) }
+        session.press(.commit)
+        try await session.flush()
+        #expect(local.writes == 0)
+        for index in 0..<50 {
+            try session.register(reading: "かな" + String(index), surface: "香奈")
+        }
+        try await session.flush()
+        #expect(local.probes == 1)
+        #expect(local.writes == 1)
+        let next = KeyboardSession(document: Document())
+        try await next.openStorage(shared: nil, local: local)
+        #expect(next.personal == session.personal)
+    }
+
+    @Test func ordinaryCommitsReachStorageWithoutExplicitFlush() async throws {
+        let local = MemoryStorage()
+        let session = KeyboardSession(document: Document(), converter: Converter())
+        try await session.openStorage(shared: nil, local: local)
+        await convertKana(session)
+        session.press(.commit)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while local.writes == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(local.writes == 1)
+        let next = KeyboardSession(document: Document())
+        try await next.openStorage(shared: nil, local: local)
+        #expect(next.personal.unigrams == ["仮名": 1])
+    }
+
+    @Test func recentNewTermsStillCountWhenStatisticsAreFull() async throws {
+        let session = KeyboardSession(document: Document(), converter: Converter())
+        for n in 0...512 {
+            let word = "佳奈" + String(n)
+            try session.register(reading: "かな", surface: word)
+            await convertKana(session)
+            session.press(.select(word))
+            session.press(.commit)
+            try session.unregister(reading: "かな", surface: word)
+        }
+        let local = MemoryStorage()
+        let restored = KeyboardSession(document: Document())
+        try await restored.openStorage(shared: nil, local: local)
+        let backup = try await session.backup()
+        try await restored.restore(backup)
+        let next = KeyboardSession(document: Document())
+        try await next.openStorage(shared: nil, local: local)
+        #expect(next.personal == session.personal)
+        #expect(next.personal.unigrams.count == 512)
+        #expect(next.personal.conversionCount == 513)
+        #expect(next.personal.unigrams["佳奈0"] == nil)
+        #expect(next.personal.unigrams["佳奈512"] == 1)
+    }
+
+    @Test func corruptFileIsNeverReplacedDuringTyping() async throws {
+        let damaged = Data("{".utf8)
+        let local = MemoryStorage(damaged)
+        let session = KeyboardSession(document: Document(), converter: Converter())
+        await #expect(throws: (any Error).self) { try await session.openStorage(shared: nil, local: local) }
+        await convertKana(session)
+        session.press(.commit)
+        await #expect(throws: (any Error).self) { try await session.flush() }
+        #expect(session.personal.unigrams == ["仮名": 1])
+        #expect(local.read() == damaged)
+    }
+
+    @Test func fileProbeFallsBackWhenGroupIsNotADirectory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("shared")
+        try Data([1]).write(to: file)
+        let local = FileStorage(directory: root.appendingPathComponent("PersonalIME"))
+        let session = KeyboardSession(document: Document())
+        try await session.openStorage(shared: FileStorage(directory: file), local: local)
+        #expect(session.location == .local)
+        for _ in 0..<32 { session.press(.flick(ka, nil)) }
+        session.press(.commit)
+        #expect(try local.read() == nil)
+        session.useModel(.highPrecision)
+        try await session.flush()
+        let next = KeyboardSession(document: Document())
+        try await next.openStorage(shared: nil, local: local)
+        #expect(next.personal.model == .highPrecision)
+        #expect(try Data(contentsOf: file) == Data([1]))
     }
 
     @Test func stagesUseContextBeforeTheFirstStroke() async throws {

@@ -1,4 +1,5 @@
 #if os(Linux)
+import Foundation
 import KanaKanjiConverterModule
 
 @MainActor
@@ -22,7 +23,27 @@ private final class ReplayDocument: KeyboardDocument {
 
 @MainActor
 package struct SessionReplay {
-    enum Failure: Error { case unsupportedInput, missingMark, incompleteConversion, missingCommit }
+    enum Failure: Error { case unsupportedInput, missingMark, incompleteConversion, missingCommit, missingStatistics }
+
+    private static let store = PersonalStore()
+    private static let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+
+    package static func start() async throws {
+        try await store.open(shared: nil, local: FileStorage(directory: directory))
+    }
+
+    package static func finish(count: Int) async throws {
+        try await store.flush()
+        let directory = directory
+        let saved = try await Task.detached {
+            defer { try? FileManager.default.removeItem(at: directory) }
+            guard let bytes = try FileStorage(directory: directory).read() else { throw Failure.missingStatistics }
+            return try JSONDecoder().decode(PersonalData.self, from: bytes)
+        }.value
+        guard saved == store.data, saved.conversionCount == count else {
+            throw Failure.missingStatistics
+        }
+    }
 
     package let strokes: [Duration]
     package let primary: String
@@ -47,7 +68,7 @@ package struct SessionReplay {
 
     package init(_ input: ConversionRequest, using converter: OnDeviceConverter) async throws {
         let document = ReplayDocument(input)
-        let session = KeyboardSession(document: document, converter: converter)
+        let session = KeyboardSession(document: document, converter: converter, store: Self.store)
         let keys = input.reading.compactMap { Self.keys[$0] }
         guard !keys.isEmpty, keys.count == input.reading.count, input.corrections.isEmpty,
               input.profile == PersonalProfile() else { throw Failure.unsupportedInput }

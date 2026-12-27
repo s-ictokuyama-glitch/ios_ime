@@ -94,6 +94,12 @@ enum CLI {
                                           compareContext: !greedy)
         let decoder = JSONDecoder()
         let encoder = JSONEncoder()
+        #if os(Linux)
+        if replay {
+            do { try await SessionReplay.start() }
+            catch { fail("replay storage: \(error)") }
+        }
+        #endif
         var count = 0
         while let line = readLine() {
             do {
@@ -104,6 +110,12 @@ enum CLI {
             } catch { fail("line \(count + 1) \(error)") }
         }
         if count == 0 { fail("empty request stream") }
+        #if os(Linux)
+        if replay {
+            do { try await SessionReplay.finish(count: count) }
+            catch { fail("replay statistics: \(error)") }
+        }
+        #endif
     }
 
     static func fail(_ message: String) -> Never {
