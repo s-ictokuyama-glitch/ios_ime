@@ -46,6 +46,7 @@ def build(target, jobs):
     build_dir = CACHE / ("cpu-" + target)
     flags = [
         "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=OFF", "-DLLAMA_CURL=OFF",
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
         "-DGGML_OPENMP=OFF", "-DGGML_METAL=OFF", "-DGGML_BACKEND_DL=OFF", "-DGGML_BLAS=OFF",
         "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_SERVER=OFF", "-DGGML_CCACHE=OFF",
     ]

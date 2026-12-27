@@ -34,7 +34,7 @@ final class ZenzDecoder {
         return result
     }
 
-    private func prompt(_ request: ConversionRequest) throws -> (prefix: [NeuralToken], neutral: String) {
+    private func prompt(_ request: ConversionRequest) throws -> (prefix: [NeuralToken], neutral: String, canReorder: Bool) {
         func clean(_ text: String) -> String {
             text.components(separatedBy: Self.reserved).joined().replacingOccurrences(of: " ", with: "　")
         }
@@ -60,24 +60,26 @@ final class ZenzDecoder {
 
         var records = [[NeuralToken]]()
         var remaining = budget - prompt.count
+        var canReorder = !request.left.isEmpty
         for entry in request.corrections.suffix(4).reversed() where remaining > 0 {
             guard !entry.reading.isEmpty, !entry.surface.isEmpty,
                   entry.reading.rangeOfCharacter(from: Self.reserved) == nil,
                   entry.surface.rangeOfCharacter(from: Self.reserved) == nil else { continue }
             var record = try tokens("\u{EE00}" + entry.reading.toKatakana() + "\u{EE01}" + entry.surface)
             record.append(model.eos)
-            if record.count <= remaining {
-                records.append(record)
-                remaining -= record.count
-            }
+            guard record.count <= remaining else { break }
+            if entry.reading == request.reading { canReorder = false }
+            records.append(record)
+            remaining -= record.count
         }
-        if records.isEmpty { return (prompt, neutral) }
-        return (records.reversed().flatMap { $0 } + prompt, neutral)
+        if records.isEmpty { return (prompt, neutral, canReorder) }
+        return (records.reversed().flatMap { $0 } + prompt, neutral, canReorder)
     }
 
-    func convert(_ request: ConversionRequest, cachedBytes: Int, compareContext: Bool) throws -> Inference {
-        let (prefix, neutral) = try prompt(request)
-        var compare = compareContext && request.canCompareContext
+    func convert(_ request: ConversionRequest, cachedBytes: Int, compareContext: Bool) throws
+        -> (inference: Inference, canReorder: Bool) {
+        let (prefix, neutral, canReorder) = try prompt(request)
+        var compare = compareContext && canReorder
         var promptTokens = prefix.count
         try Task.checkCancellation()
         guard context.removeSequence(0, from: 0) else { throw Failure.decode }
@@ -113,8 +115,9 @@ final class ZenzDecoder {
             guard scores[best].isFinite else { throw Failure.decode }
             if let end = boundaryStart(NeuralToken(best), after: generated) {
                 let text = try surface(generated[..<end])
-                return Inference(text: text, promptTokens: promptTokens, generatedTokens: generated.count,
-                                 forward: elapsed, prefill: prefill, cachedBytes: cachedBytes)
+                let result = Inference(text: text, promptTokens: promptTokens, generatedTokens: generated.count,
+                                       forward: elapsed, prefill: prefill, cachedBytes: cachedBytes)
+                return (result, canReorder)
             }
             // At the first close decision, discount the preference already present without context.
             let gap = scores[best] - scores[second]

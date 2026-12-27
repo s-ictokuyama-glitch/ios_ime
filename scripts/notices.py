@@ -23,7 +23,8 @@ swift-tokenizers by Hugging Face and contributors
 https://github.com/ensan-hcl/swift-tokenizers
 Removed nonlocal configuration and credentials lookup.
 
-chiVe 1.3 mc90 by Works Applications
+chiVe 1.3 mc90
+Copyright (c) 2024 Works Applications Co., Ltd. All rights reserved.
 https://github.com/WorksApplications/chiVe
 Subset converted to a read-only four-bit word index under Apache License 2.0.
 

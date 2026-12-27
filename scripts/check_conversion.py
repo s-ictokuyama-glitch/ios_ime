@@ -35,21 +35,31 @@ def check_replay(rows):
 
 
 def check_context(weight):
+    preferred = {"reading": "あめ", "surface": "飴"}
+    oversized = {"reading": "かな" * 140, "surface": "仮名" * 140}
     requests = [
         {"id": "neutral", "reading": "きかん"},
         {"id": "right", "reading": "きかん", "right": "の設計"},
         {"id": "initial", "reading": "あめ"},
-        {"id": "choice", "reading": "あめ", "corrections": [{"reading": "あめ", "surface": "飴"}]},
+        {"id": "choice", "reading": "あめ", "corrections": [preferred]},
         {"id": "cleared", "reading": "あめ"},
+        {"id": "newest-too-long", "reading": "あめ", "corrections": [preferred, oversized]},
+        {"id": "oldest-too-long", "reading": "あめ", "corrections": [oversized, preferred]},
         {"id": "whole", "reading": "さんかして、", "left": "大会に"},
     ]
     rows = convert(requests, weight)
     top = [r["candidates"][0] for r in rows]
-    if top[:5] != ["期間", "機関", "雨", "飴", "雨"]:
+    if top[:-1] != ["期間", "機関", "雨", "飴", "雨", "雨", "飴"]:
         raise ValueError(f"context or correction regression: {top}")
     choices = rows[-1]["candidates"]
     if "参加して、" not in choices or {"参加", "参加し", "参加して"}.intersection(choices):
         raise ValueError(f"incomplete candidate for whole reading: {choices}")
+    context = {"reading": "けっさい", "left": "上司に求める"}
+    previous = {"reading": "けっさい", "surface": "決済"}
+    fresh, dropped = convert([{**context, "id": "fresh"},
+                              {**context, "id": "dropped", "corrections": [previous, oversized]}], weight)
+    if fresh["candidates"] != dropped["candidates"]:
+        raise ValueError("discarded corrections still affect the order of candidates")
     check_replay(convert(replay_inputs(1), weight, replay=True))
     print(weight.name, "context, correction records and session replay passed")
 

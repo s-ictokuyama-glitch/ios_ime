@@ -32,10 +32,6 @@ public struct ConversionRequest: Sendable {
     public let profile: PersonalProfile
     public var primary: [String] = []
 
-    var canCompareContext: Bool {
-        !left.isEmpty && !corrections.suffix(4).contains { $0.reading == reading }
-    }
-
     public init(reading: String, left: String = "", right: String = "",
                 corrections: [Correction] = [], profile: PersonalProfile = .init()) {
         self.reading = reading
@@ -137,12 +133,12 @@ public actor OnDeviceConverter {
         let decoder = try self.decoder ?? ZenzDecoder(weight: weight)
         self.decoder = decoder
         var result = try decoder.convert(request, cachedBytes: store.loudses.bytes, compareContext: compareContext)
-        if let associationURL, request.canCompareContext {
+        if let associationURL, result.canReorder {
             let associations = try self.associations ?? WordAssociations(at: associationURL)
             self.associations = associations
-            result.reorder(request, using: associations)
+            result.inference.reorder(request, using: associations)
         }
         try Task.checkCancellation()
-        return result
+        return result.inference
     }
 }

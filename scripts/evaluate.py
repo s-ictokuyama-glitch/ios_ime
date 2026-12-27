@@ -9,6 +9,12 @@ import unicodedata
 from assets import CACHE, ROOT, VENDOR, fetch
 
 BINARY = ROOT / ".build" / "release" / "ime-bench"
+if (ROOT / ".build" / "out").is_dir():
+    product = Path(subprocess.check_output(
+        ["swift", "build", "-c", "release", "--show-bin-path"], cwd=ROOT, text=True
+    ).strip()) / "ime-bench"
+    if product.is_file() and (not BINARY.is_file() or product.stat().st_mtime_ns > BINARY.stat().st_mtime_ns):
+        BINARY = product
 DICTIONARY = VENDOR / "dic" / "Dictionary"
 ASSOCIATIONS = CACHE / "Associations.bin"
 STANDARD = CACHE / "Q5_K_M.gguf"
