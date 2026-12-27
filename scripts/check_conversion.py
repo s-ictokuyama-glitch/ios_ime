@@ -82,6 +82,10 @@ def check_scores():
 if __name__ == "__main__":
     for model in (STANDARD, CACHE / "Q8_0.gguf", CACHE / "v3.2.gguf"):
         check_context(model)
+    long_reading = "あ" * 54
+    row, = convert([{"id": "long", "reading": long_reading}], replay=True)
+    if len(row["strokesNS"]) != len(long_reading) or row["commitNS"] < row["contextNS"]:
+        raise ValueError("incomplete replay for a surface longer than a stored term")
     check_scores()
     for args, payload in [
         ([DICTIONARY, CACHE / "missing.gguf"], '{"id":"a","reading":"あめ"}'),

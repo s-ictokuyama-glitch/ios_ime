@@ -162,18 +162,11 @@ final class KeyboardViewController: UIInputViewController {
         super.viewWillAppear(animated)
         updateDocument()
         Task { [weak self] in
-            let result = await Self.startup.result
+            _ = await Self.startup.result
             guard let self, let session else { return }
             storageReady = true
-            switch result {
-            case .success:
-                changeModel(session.personal.model)
-                settings.storageDidOpen(true)
-            case .failure:
-                let recovered = session.location != nil && !session.saveFailed
-                if recovered { changeModel(session.personal.model) }
-                settings.storageDidOpen(recovered)
-            }
+            if session.storageState == .available { changeModel(session.personal.model) }
+            settings.render()
             refresh()
         }
     }

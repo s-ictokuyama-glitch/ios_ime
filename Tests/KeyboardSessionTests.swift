@@ -282,6 +282,15 @@ struct KeyboardSessionTests {
         let fields = try #require(JSONSerialization.jsonObject(with: valid) as? [String: Any])
         #expect(fields["version"] as? Int == 1)
         var invalid = [Data("{".utf8), Data("{}".utf8), Data([0xff]), Data(count: PersonalData.maxJSONBytes + 1)]
+        let text = String(decoding: valid, as: UTF8.self)
+        let trailing = String(text.dropLast()) + ", \n}"
+        let repeated = #"{"\u0076ersion":1,"version":2,"# + text.dropFirst()
+        invalid.append(Data(trailing.utf8))
+        invalid.append(Data(repeated.utf8))
+        for malformed in [#""\q""#, "1e", "01"] {
+            let extra = String(text.dropLast()) + #","extra":"# + malformed + "}"
+            invalid.append(Data(extra.utf8))
+        }
         for (key, value) in ["version": 99, "delayMilliseconds": 99, "model": -1,
                              "unigrams": ["佳奈": -1], "dictionary": ["かな": [""]]] as [String: Any] {
             var bad = fields
@@ -293,6 +302,32 @@ struct KeyboardSessionTests {
             #expect(session.personal == before)
             #expect(local.read() == saved)
         }
+    }
+
+    @Test func backupAcceptsFormattingAndEscapedPunctuation() async throws {
+        let source = KeyboardSession(document: Document())
+        try source.register(reading: "かな", surface: "名,]} \"\\\":仮名")
+        let object = try JSONSerialization.jsonObject(with: await source.backup())
+        let pretty = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+        let restored = KeyboardSession(document: Document())
+        try await restored.restore(pretty)
+        #expect(restored.personal == source.personal)
+    }
+
+    @Test func saturatedStatisticsStillAllowCorrections() async throws {
+        let session = KeyboardSession(document: Document(), converter: Converter())
+        let backup = try await session.backup()
+        var fields = try #require(JSONSerialization.jsonObject(with: backup) as? [String: Any])
+        fields["conversionCount"] = Int.max
+        try await session.restore(JSONSerialization.data(withJSONObject: fields))
+        await convertKana(session)
+        session.press(.select("香奈"))
+        session.press(.commit)
+        #expect(session.personal.corrections.last?.surface == "香奈")
+        #expect(session.personal.conversionCount == Int.max)
+        let next = KeyboardSession(document: Document())
+        try await next.restore(session.backup())
+        #expect(next.personal == session.personal)
     }
 
     @Test func failedWriteIsRetriedAndCannotReplaceGoodData() async throws {
@@ -348,11 +383,25 @@ struct KeyboardSessionTests {
         try source.register(reading: "かな", surface: "香奈")
         let backup = try await source.backup()
         let local = MemoryStorage(Data("{".utf8))
-        let session = KeyboardSession(document: Document())
+        let store = PersonalStore(waitForStorage: true)
+        let session = KeyboardSession(document: Document(), store: store)
+        #expect(session.storageState == .opening)
         await #expect(throws: (any Error).self) { try await session.openStorage(shared: nil, local: local) }
+        #expect(session.storageState == .unavailable)
         try await session.restore(backup)
         #expect(!session.saveFailed)
-        try await session.openStorage(shared: nil, local: local)
+        #expect(session.storageState == .available)
+        local.allowWrites(false)
+        try session.register(reading: "かな", surface: "佳奈")
+        await #expect(throws: (any Error).self) { try await session.flush() }
+        let next = KeyboardSession(document: Document(), store: store)
+        try await next.openStorage(shared: nil, local: local)
+        #expect(next.storageState == .available)
+        #expect(next.saveFailed)
+        local.allowWrites(true)
+        try next.unregister(reading: "かな", surface: "佳奈")
+        try await next.flush()
+        #expect(!next.saveFailed)
         #expect(local.probes == 1)
         let restarted = KeyboardSession(document: Document())
         try await restarted.openStorage(shared: nil, local: local)
@@ -398,6 +447,22 @@ struct KeyboardSessionTests {
         #expect(next.personal == session.personal)
     }
 
+    @Test func ordinaryCommitsReachStorageWithoutExplicitFlush() async throws {
+        let local = MemoryStorage()
+        let session = KeyboardSession(document: Document(), converter: Converter())
+        try await session.openStorage(shared: nil, local: local)
+        await convertKana(session)
+        session.press(.commit)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while local.writes == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(local.writes == 1)
+        let next = KeyboardSession(document: Document())
+        try await next.openStorage(shared: nil, local: local)
+        #expect(next.personal.unigrams == ["仮名": 1])
+    }
+
     @Test func recentNewTermsStillCountWhenStatisticsAreFull() async throws {
         let session = KeyboardSession(document: Document(), converter: Converter())
         for n in 0...512 {
@@ -417,6 +482,7 @@ struct KeyboardSessionTests {
         try await next.openStorage(shared: nil, local: local)
         #expect(next.personal == session.personal)
         #expect(next.personal.unigrams.count == 512)
+        #expect(next.personal.conversionCount == 513)
         #expect(next.personal.unigrams["佳奈0"] == nil)
         #expect(next.personal.unigrams["佳奈512"] == 1)
     }

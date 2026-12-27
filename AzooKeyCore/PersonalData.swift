@@ -20,6 +20,7 @@ struct PersonalData: Codable, Equatable, Sendable {
     var blocked: [String: Set<String>] = [:]
     var profile = PersonalProfile()
     var corrections: [Correction] = []
+    private(set) var conversionCount = 0
     private(set) var unigrams: [String: Int] = [:]
     private var entries: [String] = []
     private var oldest = 0
@@ -56,17 +57,25 @@ struct PersonalData: Codable, Equatable, Sendable {
                   words.allSatisfy(Self.validTerm) else { throw Invalid.word }
         }
         guard corrections.allSatisfy({ Self.validTerm($0.reading) && Self.validTerm($0.surface) }),
-              unigrams.allSatisfy({ Self.validTerm($0.key) && $0.value > 0 }) else { throw Invalid.word }
+              conversionCount >= 0 else { throw Invalid.word }
+        var remaining = conversionCount
+        for (word, count) in unigrams {
+            guard Self.validTerm(word), count > 0, count <= remaining else { throw Invalid.word }
+            remaining -= count
+        }
     }
 
     mutating func record(reading: String, surface: String, corrected: Bool) {
+        let canCount = conversionCount < Int.max
+        if canCount { conversionCount += 1 }
         guard Self.validTerm(surface) else { return }
         if corrected, Self.validTerm(reading) {
             if corrections.count == 4 { corrections.removeFirst() }
             corrections.append(Correction(reading: reading, surface: surface))
         }
+        guard canCount else { return }
         if let count = unigrams[surface] {
-            if count < Int.max { unigrams[surface] = count + 1 }
+            unigrams[surface] = count + 1
         } else {
             if entries.count == Self.maxUnigrams {
                 unigrams[entries[oldest]] = nil

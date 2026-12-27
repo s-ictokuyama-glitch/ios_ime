@@ -4,6 +4,10 @@ enum StorageLocation: Sendable, Equatable {
     case shared, local
 }
 
+enum StorageState: Sendable, Equatable {
+    case opening, available, unavailable
+}
+
 protocol StorageContainer: Sendable {
     func probe() throws
     func read() throws -> Data?
@@ -72,9 +76,50 @@ private actor StorageProvider {
         guard !bytes.contains(0), String(data: bytes, encoding: .utf8) != nil else {
             throw CocoaError(.fileReadInapplicableStringEncoding)
         }
-        let value = try JSONDecoder().decode(PersonalData.self, from: bytes)
+        let decoder = JSONDecoder()
+        let value = try decoder.decode(PersonalData.self, from: bytes)
         try value.validate()
+        _ = try JSONSerialization.jsonObject(with: bytes)
+        try checkSeparators(bytes, decoder: decoder)
         return value
+    }
+
+    // JSONDecoder accepts trailing commas and collapses duplicate object keys.
+    private func checkSeparators(_ bytes: Data, decoder: JSONDecoder) throws {
+        var keys: [Set<String>] = []
+        var afterComma = false
+        var literal = bytes.prefix(0)
+        var quotedAt: Data.Index?
+        var escaped = false
+        for i in bytes.indices {
+            let byte = bytes[i]
+            if let start = quotedAt {
+                if escaped {
+                    escaped = false
+                } else if byte == UInt8(ascii: "\\") {
+                    escaped = true
+                } else if byte == UInt8(ascii: "\"") {
+                    literal = bytes[start...i]
+                    quotedAt = nil
+                }
+                continue
+            }
+            switch byte {
+            case 0x20, 0x09, 0x0A, 0x0D: continue
+            case UInt8(ascii: "\""): quotedAt = i
+            case UInt8(ascii: "{"): keys.append([])
+            case UInt8(ascii: ":"):
+                let key = try decoder.decode(String.self, from: literal)
+                guard !keys.isEmpty, keys[keys.count - 1].insert(key).inserted else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+            case UInt8(ascii: "}"), UInt8(ascii: "]"):
+                guard !afterComma else { throw CocoaError(.fileReadCorruptFile) }
+                if byte == UInt8(ascii: "}") { keys.removeLast() }
+            default: break
+            }
+            afterComma = byte == UInt8(ascii: ",")
+        }
     }
 
     func encode(_ value: PersonalData) throws -> Data {
@@ -96,6 +141,10 @@ final class PersonalStore {
     private(set) var data = PersonalData()
     private(set) var location: StorageLocation?
     private(set) var saveFailed = false
+    var state: StorageState {
+        if loadError != nil { return .unavailable }
+        return location == nil ? .opening : .available
+    }
 
     private typealias Edit = @Sendable (inout PersonalData) -> Void
     private let provider = StorageProvider()
@@ -155,8 +204,8 @@ final class PersonalStore {
     private func scheduleSave() {
         guard location != nil, loadError == nil, dirty, !saveQueued else { return }
         saveQueued = true
-        Task {
-            try? await Task.sleep(for: .milliseconds(100))
+        Task(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(500))
             enqueue { [self] in
                 saveQueued = false
                 try await saveChanges()

@@ -53,6 +53,7 @@ final class KeyboardSession {
 
     var personal: PersonalData { store.data }
     var location: StorageLocation? { store.location }
+    var storageState: StorageState { store.state }
     var saveFailed: Bool { store.saveFailed }
 
     func openStorage(shared: (any StorageContainer)?, local: any StorageContainer) async throws {

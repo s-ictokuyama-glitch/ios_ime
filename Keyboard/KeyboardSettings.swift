@@ -51,8 +51,7 @@ final class KeyboardSettings: UIView {
     private var timer: Timer?
     private weak var session: KeyboardSession?
     private var fullAccess = false
-    private enum StorageState { case opening, available, unavailable }
-    private var storage = StorageState.opening
+    private var storage: StorageState { session?.storageState ?? .opening }
     private var busy = false
     private var available: Bool { storage == .available }
 
@@ -113,11 +112,6 @@ final class KeyboardSettings: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func storageDidOpen(_ success: Bool) {
-        storage = success ? .available : .unavailable
-        render()
-    }
-
     func show(session: KeyboardSession, fullAccess: Bool) {
         self.session = session
         self.fullAccess = fullAccess
@@ -142,7 +136,7 @@ final class KeyboardSettings: UIView {
         isHidden = true
     }
 
-    private func render() {
+    func render() {
         guard let session else { return }
         pasteTarget = nil
         for view in body.arrangedSubviews { view.removeFromSuperview() }
@@ -297,7 +291,6 @@ final class KeyboardSettings: UIView {
                     let bytes = await Task.detached { Data(text.utf8) }.value
                     try await session.restore(bytes)
                     onRestore?(session)
-                    storage = .available
                     guard self.session === session else { return }
                     render()
                     notify("復元しました")

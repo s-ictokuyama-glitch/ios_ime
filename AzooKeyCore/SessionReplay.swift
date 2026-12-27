@@ -40,7 +40,7 @@ package struct SessionReplay {
             guard let bytes = try FileStorage(directory: directory).read() else { throw Failure.missingStatistics }
             return try JSONDecoder().decode(PersonalData.self, from: bytes)
         }.value
-        guard saved == store.data, saved.unigrams.values.reduce(0, +) == count else {
+        guard saved == store.data, saved.conversionCount == count else {
             throw Failure.missingStatistics
         }
     }
