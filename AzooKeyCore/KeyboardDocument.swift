@@ -6,6 +6,53 @@ struct DocumentContext: Hashable {
     let right: String?
     let documentIdentifier: UUID
 
+    init(left: String?, selection: String?, right: String?, documentIdentifier: UUID) {
+        let hidden = left == nil && right == nil
+        self.left = hidden ? nil : left ?? ""
+        self.right = hidden ? nil : right ?? ""
+        self.selection = selection?.isEmpty == true ? nil : selection
+        self.documentIdentifier = documentIdentifier
+    }
+
+    func inserting(_ text: String) -> Self {
+        guard let left else { return self }
+        return Self(left: left + text, selection: nil, right: right, documentIdentifier: documentIdentifier)
+    }
+
+    var deletingBackward: Self {
+        let before = left ?? ""
+        return Self(left: selection?.isEmpty == false ? before : String(before.dropLast()),
+                    selection: nil, right: right, documentIdentifier: documentIdentifier)
+    }
+
+    func shows(_ text: String, in current: Self, reading: String = "") -> Bool {
+        (current.left ?? "") != (left ?? "") && matches(current, marking: text, reading: reading)
+    }
+
+    func advancesReading(_ reading: String, from previous: Self, to current: Self) -> Bool {
+        guard shows(reading, in: previous, reading: reading),
+              shows(reading, in: current, reading: reading) else { return false }
+        let projected = (left ?? "") + reading
+        guard let before = projected.range(of: previous.left ?? ""),
+              let after = projected.range(of: current.left ?? "") else { return false }
+        return before.upperBound < after.upperBound
+    }
+
+    func matches(_ current: Self, marking text: String, reading: String = "") -> Bool {
+        guard current.documentIdentifier == documentIdentifier, current.selection?.isEmpty != false,
+              (current.right ?? "") == (right ?? "") else { return false }
+        let before = current.left ?? ""
+        let start = left ?? ""
+        if before == start { return true }
+        guard !text.isEmpty, !before.isEmpty else { return false }
+        let marked = start + text
+        if before == marked || (before.count >= start.count && marked.hasSuffix(before)) { return true }
+        guard !reading.isEmpty else { return false }
+        if before.hasPrefix(start) { return reading.hasPrefix(before.dropFirst(start.count)) }
+        // 未確定文字列を含む入力先では、打鍵途中の読みで左文脈の先頭が押し出される。
+        return before.count >= start.count && (start + reading).contains(before)
+    }
+
     func moving(by offset: Int) -> (context: Self, utf16Offset: Int) {
         let lhs = left ?? ""
         let rhs = right ?? ""
@@ -50,27 +97,43 @@ extension KeyboardDocument {
     }
 }
 
-final class CursorMove {
+final class PendingDocumentChange {
     private let origin: DocumentContext
-    private var intermediate: Set<DocumentContext> = []
+    private var intermediate: [DocumentContext] = []
+    var atCapacity: Bool { intermediate.count == 32 }
+    private let undo: (base: DocumentContext, text: String, reading: String)?
     private(set) var target: DocumentContext
     var timedOut = false
 
-    init(origin: DocumentContext, target: DocumentContext) {
+    init(origin: DocumentContext, target: DocumentContext, undoing commit: (text: String, reading: String)? = nil) {
         self.origin = origin
         self.target = target
+        self.undo = commit.map { (target, $0.text, $0.reading) }
     }
 
     func advance(to next: DocumentContext) {
-        intermediate.insert(target)
+        guard target != next else { return }
+        if atCapacity { intermediate.removeFirst() }
+        intermediate.append(target)
         target = next
+        timedOut = false
     }
 
     func inTransit(_ current: DocumentContext) -> Bool {
-        current == origin || intermediate.contains(current)
+        guard current.documentIdentifier == target.documentIdentifier,
+              current.selection?.isEmpty != false else { return false }
+        if current == origin || intermediate.contains(current) { return true }
+        guard let undo, current.right == undo.base.right, let before = current.left else { return false }
+        if undo.base.matches(current, marking: undo.reading) { return true }
+        let start = undo.base.left ?? ""
+        if before.hasPrefix(start), undo.text.hasPrefix(before.dropFirst(start.count)) { return true }
+        // 左文脈が一定長に切り詰められる入力先では、削除するたびに表示範囲が左へずれる。
+        guard before.count == start.count, let committed = origin.left,
+              committed.count < start.count + undo.text.count else { return false }
+        return (start + undo.text).contains(before)
     }
 
-    func resolve(_ current: DocumentContext, marking reading: String) -> DocumentContext? {
+    func resolve(_ current: DocumentContext, marking text: String, reading: String) -> DocumentContext? {
         guard current.documentIdentifier == target.documentIdentifier,
               current.selection?.isEmpty != false else { return nil }
         let before = current.left ?? ""
@@ -78,15 +141,20 @@ final class CursorMove {
         let start = target.left ?? ""
         let end = target.right ?? ""
         if before == start && after == end { return current }
+        if target.left == nil { return current }
+        if target == undo?.base { return target.matches(current, marking: text, reading: reading) ? target : nil }
         guard !inTransit(current) else { return nil }
-        guard after.hasPrefix(end) || (!after.isEmpty && end.hasPrefix(after)) else { return nil }
+        if target.matches(current, marking: text, reading: reading) { return target }
+        guard after == end || (after.count == (origin.right ?? "").count &&
+            (after.hasPrefix(end) || (!after.isEmpty && end.hasPrefix(after)))) else { return nil }
         func matches(_ prefix: String) -> Bool {
+            if prefix == start { return true }
             guard prefix.hasSuffix(start) || (!prefix.isEmpty && start.hasSuffix(prefix)) else { return false }
-            if prefix == start || after == end { return true }
-            return prefix.count == (origin.left ?? "").count && after.count == (origin.right ?? "").count
+            let width = (origin.left ?? "").count
+            return prefix.count == width || (width < prefix.count && prefix.count < start.count)
         }
-        if !reading.isEmpty, before.hasSuffix(reading) {
-            let prefix = String(before.dropLast(reading.count))
+        if !text.isEmpty, before.hasSuffix(text) {
+            let prefix = String(before.dropLast(text.count))
             if matches(prefix) {
                 return DocumentContext(left: prefix, selection: nil, right: current.right,
                                        documentIdentifier: current.documentIdentifier)

@@ -71,6 +71,7 @@ def main():
     parser.add_argument("--before-model", type=Path, default=STANDARD)
     parser.add_argument("--after-model", type=Path, default=STANDARD)
     parser.add_argument("--legacy", action="store_true", help="use greedy decoding without associations for A")
+    parser.add_argument("--live-before", action="store_true", help="let A wait for the real 180 ms timer")
     parser.add_argument("--live-after", action="store_true", help="let B wait for the real 180 ms timer")
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--cycles", type=int, default=12)
@@ -80,7 +81,8 @@ def main():
     if args.runs < 5 or args.cycles < 1:
         parser.error("need at least five pairs and one measured cycle")
     commands = {
-        "A": dict(weight=args.before_model, binary=args.before, associations=not args.legacy, greedy=args.legacy),
+        "A": dict(weight=args.before_model, binary=args.before, associations=not args.legacy,
+                  greedy=args.legacy, live=args.live_before),
         "B": dict(weight=args.after_model, binary=args.after, live=args.live_after),
     }
     directory = args.output
