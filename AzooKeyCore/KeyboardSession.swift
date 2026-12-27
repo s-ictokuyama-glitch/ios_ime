@@ -204,7 +204,7 @@ final class KeyboardSession {
                 if !reading.isEmpty { context = current }
                 return current
             }
-            if pending.inTransit(observed) { return pending.target }
+            if pending.inTransit(observed, marking: visible, reading: reading) { return pending.target }
         } else if let context {
             if context.matches(observed, marking: marked, reading: reading) ||
                 replacedMarks.contains(where: { context.shows($0, in: observed) }) { return context }
@@ -393,7 +393,11 @@ final class KeyboardSession {
             if reading.isEmpty {
                 lastCommit = nil
                 let current = document.context
-                context = position(current) ?? current
+                let start = position(current) ?? current
+                if start.selection != nil {
+                    expectChange(from: start, to: start.inserting(""))
+                }
+                context = pending?.target ?? start
             }
             reading += text
             readingCursor += text.utf16.count

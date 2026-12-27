@@ -238,8 +238,9 @@ final class KeyboardViewController: UIInputViewController {
         operate { $0.press(key, flick: flick, shifted: shifted) }
     }
 
-    func beginTrackpad() {
+    func beginTrackpad() -> Bool {
         operate { $0.beginTrackpad() }
+        return session?.isTrackingCursor == true
     }
 
     func dragTrackpad(from anchor: CGPoint, to point: CGPoint) -> CGPoint? {
@@ -247,7 +248,8 @@ final class KeyboardViewController: UIInputViewController {
         guard let session, session.isTrackingCursor else { return nil }
         sendingKey = true
         defer { sendingKey = false }
-        return session.dragTrackpad(from: anchor, to: point)
+        let next = session.dragTrackpad(from: anchor, to: point)
+        return session.isTrackingCursor ? next : nil
     }
 
     func endTrackpad() {

@@ -10,7 +10,11 @@ final class KeyboardPanel: UIView {
     private var composing = false
     private var shifted = false
     private var haptics: UIImpactFeedbackGenerator?
-    private var dragOrigin: CGPoint?
+    private var dragOrigin: CGPoint? {
+        didSet {
+            if (oldValue == nil) != (dragOrigin == nil) { setTracking(dragOrigin != nil) }
+        }
+    }
     private lazy var hold: UILongPressGestureRecognizer = {
         let gesture = UILongPressGestureRecognizer(target: self, action: #selector(track(_:)))
         gesture.minimumPressDuration = 0.35
@@ -57,6 +61,7 @@ final class KeyboardPanel: UIView {
     }
 
     func show(_ session: KeyboardSession) {
+        if dragOrigin != nil && !session.isTrackingCursor { dragOrigin = nil }
         let next = session.page
         let changed = page != next
         let undo = session.canUndo
@@ -127,7 +132,6 @@ final class KeyboardPanel: UIView {
     private func cancelTrackpad() {
         guard dragOrigin != nil else { return }
         dragOrigin = nil
-        setTracking(false)
         owner?.endTrackpad()
     }
 
@@ -135,13 +139,15 @@ final class KeyboardPanel: UIView {
         let point = gesture.location(in: self)
         switch gesture.state {
         case .began:
+            guard owner?.beginTrackpad() == true else { return }
             dragOrigin = point
-            setTracking(true)
-            owner?.beginTrackpad()
         case .changed, .ended:
             guard let anchor = dragOrigin else { return }
-            dragOrigin = owner?.dragTrackpad(from: anchor, to: point)
-            if gesture.state == .ended { cancelTrackpad() }
+            guard let next = owner?.dragTrackpad(from: anchor, to: point), gesture.state != .ended else {
+                cancelTrackpad()
+                return
+            }
+            dragOrigin = next
         case .cancelled, .failed:
             cancelTrackpad()
         default: break

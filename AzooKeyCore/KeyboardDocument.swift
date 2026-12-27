@@ -15,8 +15,7 @@ struct DocumentContext: Hashable {
     }
 
     func inserting(_ text: String) -> Self {
-        guard let left else { return self }
-        return Self(left: left + text, selection: nil, right: right, documentIdentifier: documentIdentifier)
+        Self(left: left.map { $0 + text }, selection: nil, right: right, documentIdentifier: documentIdentifier)
     }
 
     var deletingBackward: Self {
@@ -119,10 +118,16 @@ final class PendingDocumentChange {
         timedOut = false
     }
 
-    func inTransit(_ current: DocumentContext) -> Bool {
-        guard current.documentIdentifier == target.documentIdentifier,
-              current.selection?.isEmpty != false else { return false }
-        if current == origin || intermediate.contains(current) { return true }
+    func inTransit(_ current: DocumentContext, marking text: String = "", reading: String = "") -> Bool {
+        guard current.documentIdentifier == target.documentIdentifier else { return false }
+        if current.selection != nil {
+            return current == origin && (intermediate.first ?? target) == origin.inserting("")
+        }
+        if current == origin || isUndoInProgress(current) { return true }
+        return intermediate.contains { match($0, in: current, marking: text, reading: reading) != nil }
+    }
+
+    private func isUndoInProgress(_ current: DocumentContext) -> Bool {
         guard let undo, current.right == undo.base.right, let before = current.left else { return false }
         if undo.base.matches(current, marking: undo.reading) { return true }
         let start = undo.base.left ?? ""
@@ -134,32 +139,37 @@ final class PendingDocumentChange {
     }
 
     func resolve(_ current: DocumentContext, marking text: String, reading: String) -> DocumentContext? {
-        guard current.documentIdentifier == target.documentIdentifier,
-              current.selection?.isEmpty != false else { return nil }
+        guard current.documentIdentifier == target.documentIdentifier, current.selection == nil else { return nil }
+        if current == target || target.left == nil { return current }
+        if target == undo?.base { return target.matches(current, marking: text, reading: reading) ? target : nil }
+        guard current != origin, !intermediate.contains(current), !isUndoInProgress(current) else { return nil }
+        return match(target, in: current, marking: text, reading: reading)
+    }
+
+    private func match(_ expected: DocumentContext, in current: DocumentContext,
+                       marking text: String, reading: String) -> DocumentContext? {
+        if expected == current { return current }
         let before = current.left ?? ""
         let after = current.right ?? ""
-        let start = target.left ?? ""
-        let end = target.right ?? ""
-        if before == start && after == end { return current }
-        if target.left == nil { return current }
-        if target == undo?.base { return target.matches(current, marking: text, reading: reading) ? target : nil }
-        guard !inTransit(current) else { return nil }
-        if target.matches(current, marking: text, reading: reading) { return target }
+        let start = expected.left ?? ""
+        let end = expected.right ?? ""
         guard after == end || (after.count == (origin.right ?? "").count &&
             (after.hasPrefix(end) || (!after.isEmpty && end.hasPrefix(after)))) else { return nil }
-        func matches(_ prefix: String) -> Bool {
+        if !text.isEmpty && expected.matches(current, marking: text, reading: reading) { return expected }
+        func matches(_ prefix: Substring) -> Bool {
             if prefix == start { return true }
             guard prefix.hasSuffix(start) || (!prefix.isEmpty && start.hasSuffix(prefix)) else { return false }
             let width = (origin.left ?? "").count
-            return prefix.count == width || (width < prefix.count && prefix.count < start.count)
+            return before.count == width || prefix.count == width ||
+                (width < prefix.count && prefix.count < start.count)
         }
         if !text.isEmpty, before.hasSuffix(text) {
-            let prefix = String(before.dropLast(text.count))
+            let prefix = before.dropLast(text.count)
             if matches(prefix) {
-                return DocumentContext(left: prefix, selection: nil, right: current.right,
+                return DocumentContext(left: String(prefix), selection: nil, right: current.right,
                                        documentIdentifier: current.documentIdentifier)
             }
         }
-        return matches(before) ? current : nil
+        return matches(before[...]) ? current : nil
     }
 }
