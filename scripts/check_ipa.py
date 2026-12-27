@@ -1,4 +1,5 @@
 import plistlib
+import hashlib
 import sys
 import zipfile
 from pathlib import PurePosixPath
@@ -28,5 +29,17 @@ with zipfile.ZipFile(sys.argv[1]) as ipa:
                     or extension["NSExtensionPrincipalClass"] != "Keyboard.KeyboardViewController"
                     or extension["NSExtensionAttributes"]["RequestsOpenAccess"] is not True):
                 sys.exit("Invalid keyboard registration or full access")
+            if "--engine" in sys.argv:
+                for name, magic, low, high in [
+                    ("Q5_K_M.gguf", b"GGUF", 22_000_000, 26_000_000),
+                    ("Q8_0.gguf", b"GGUF", 58_415_808, 58_415_808),
+                    ("Associations.bin", b"IME1", 18_271_826, 18_271_826),
+                    ("Dictionary/louds/charID.chid", b"", 1, 10_000),
+                    ("Notices.txt", b"", 1000, 500_000),
+                ]:
+                    data = ipa.read(path + "/" + name)
+                    if not low <= len(data) <= high or not data.startswith(magic):
+                        sys.exit(f"Invalid extension resource {name}")
+                    print(name, len(data), hashlib.sha256(data).hexdigest())
         print(identifier)
 print("2 App IDs, unsigned")

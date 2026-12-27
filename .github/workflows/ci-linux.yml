@@ -5,7 +5,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v6
         with:
@@ -14,8 +14,29 @@ jobs:
         run: |
           bash scripts/check_no_network.sh
           python3 scripts/check_guards.py
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v6
+        with:
+          path: |
+            .assets/*.tgz
+            .assets/Q8_0.gguf
+            .assets/v3.2.gguf
+            .assets/cpu-host
+            ~/.cache/org.swift.swiftpm
+          key: linux-zenz-${{ runner.arch }}-${{ hashFiles('scripts/assets.py', 'scripts/zenz-compact.patch', 'scripts/prepare.py', 'Package.resolved') }}
+      - name: Build the pinned CPU engine
+        run: |
+          python3 scripts/prepare.py --bench
+          bash scripts/check_engine.sh
       - name: Check Swift syntax and run keyboard sessions
         run: |
           swift --version
           swiftc -frontend -parse Keyboard/*.swift MainApp/*.swift
           swift test -c release
+          swift build -c release --product ime-bench
+          python3 scripts/check_sources.py .build/checkouts/*/Sources
+          python3 scripts/check_conversion.py
+      - name: Score every MCK-Bench 400 and AJIMEE-Bench item
+        run: python3 scripts/evaluate.py --check-stage1

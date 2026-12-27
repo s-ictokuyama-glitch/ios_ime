@@ -4,3 +4,6 @@
 *.py text eol=lf
 *.swift text eol=lf
 *.yml text eol=lf
+# Blank context lines in a unified diff consist of one space.
+*.patch text eol=lf whitespace=-blank-at-eol
+Package.resolved text eol=lf

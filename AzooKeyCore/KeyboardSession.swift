@@ -1,3 +1,12 @@
+import KanaKanjiConverterModule
+
+protocol KeyboardConverter: Actor {
+    func primary(_ reading: String) async throws -> [String]
+    func refine(_ request: ConversionRequest) async throws -> Inference
+}
+
+extension OnDeviceConverter: KeyboardConverter {}
+
 struct DocumentContext: Equatable {
     let left: String?
     let selection: String?
@@ -17,15 +26,31 @@ protocol KeyboardDocument {
 final class KeyboardSession {
     enum Key {
         case flick(FlickKey, FlickDirection?)
+        case convert, select(String)
         case delete, space, commit, newline
     }
 
     private let document: any KeyboardDocument
+    private let converter: (any KeyboardConverter)?
     private var beforeChange: DocumentContext?
+    private var context: DocumentContext?
+    private var corrections: [Correction] = []
+    private var conversion: Task<Void, Never>?
+    private var generation = 0
     private(set) var reading = ""
+    private(set) var candidates: [String] = []
+    private(set) var selectedCandidate: String?
+    private(set) var inference: Inference?
+    private(set) var conversionFailed = false
+    var onChange: (() -> Void)?
 
-    init(document: any KeyboardDocument) {
+    init(document: any KeyboardDocument, converter: (any KeyboardConverter)? = nil) {
         self.document = document
+        self.converter = converter
+    }
+
+    deinit {
+        conversion?.cancel()
     }
 
     func documentWillChange() {
@@ -34,7 +59,7 @@ final class KeyboardSession {
 
     func documentDidChange() {
         if let beforeChange, beforeChange != document.context {
-            reading = ""
+            reset()
         }
         beforeChange = nil
     }
@@ -44,15 +69,28 @@ final class KeyboardSession {
         switch key {
         case let .flick(key, direction):
             guard let text = key.text(for: direction) else { return }
+            if reading.isEmpty { context = document.context }
+            clearCandidates()
             reading += text
             document.mark(reading)
+        case .convert:
+            convert()
+        case let .select(candidate):
+            guard candidates.contains(candidate) else { return }
+            cancelConversion()
+            selectedCandidate = candidate
+            document.mark(candidate)
         case .delete:
             if reading.isEmpty {
                 document.deleteBackward()
             } else {
+                clearCandidates()
                 reading.removeLast()
                 document.mark(reading)
-                if reading.isEmpty { document.commit() }
+                if reading.isEmpty {
+                    context = nil
+                    document.commit()
+                }
             }
         case .commit:
             commit()
@@ -67,7 +105,72 @@ final class KeyboardSession {
 
     private func commit() {
         guard !reading.isEmpty else { return }
-        reading = ""
+        if let selectedCandidate, selectedCandidate != candidates.first {
+            corrections.append(Correction(reading: reading, surface: selectedCandidate))
+            if corrections.count > 4 { corrections.removeFirst() }
+        }
+        reset()
         document.commit()
+    }
+
+    private func reset() {
+        clearCandidates()
+        reading = ""
+        context = nil
+    }
+
+    private func cancelConversion() {
+        generation &+= 1
+        conversion?.cancel()
+        conversion = nil
+    }
+
+    private func clearCandidates() {
+        cancelConversion()
+        candidates = []
+        selectedCandidate = nil
+        inference = nil
+        conversionFailed = false
+    }
+
+    func revertToReading() {
+        clearCandidates()
+        if !reading.isEmpty { document.mark(reading) }
+    }
+
+    private func convert() {
+        guard let converter, let context, !reading.isEmpty else { return }
+        revertToReading()
+        let input = ConversionRequest(reading: reading, left: context.left ?? "",
+                                      right: context.right ?? "", corrections: corrections)
+        conversion = Task { [weak self, generation] in
+            do {
+                try Task.checkCancellation()
+                var request = input
+                let primary = try await converter.primary(request.reading)
+                guard self?.generation == generation, !Task.isCancelled else { return }
+                self?.show(primary)
+                try Task.checkCancellation()
+                request.primary = primary
+                let result = try await converter.refine(request)
+                guard self?.generation == generation, !Task.isCancelled else { return }
+                self?.show(result.candidates(from: primary), inference: result)
+            } catch {
+                guard self?.generation == generation, !Task.isCancelled else { return }
+                self?.conversionFailed = true
+                self?.onChange?()
+            }
+        }
+    }
+
+    private func show(_ candidates: [String], inference: Inference? = nil) {
+        self.candidates = candidates
+        self.inference = inference
+        if let first = candidates.first { document.mark(first) }
+        onChange?()
+    }
+
+    func waitForConversion() async {
+        await conversion?.value
     }
 }

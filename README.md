@@ -10,19 +10,28 @@
 2. SideStore または AltStore でファイルを選び、`Keyboard` 拡張を残して署名・インストールします。アプリと拡張で 2 App ID を使います。
 3. **設定 → 一般 → キーボード → キーボード → 新しいキーボードを追加** で **PersonalIME** を追加します。追加した項目を開き、フルアクセスを許可します。
 4. **PersonalIME** の試し入力欄で地球儀キーを長押しし、**PersonalIME** に切り替えます。「か」「な」をタップし、**確定** を押します。確定した「かな」の後ろに「か」の左フリックで「き」が入ることを確認します。
+5. 「川にかかる」の直後に「はし」と打ち、**変換** を押します。一次変換に続いて文脈補正が終わったら「橋」を確定します。左文脈を「ご飯を食べるために使う一膳の」に変えると「箸」が出ます。歯車で標準と高精度を切り替え、現在と起動後ピークのメモリ使用量を比較できます。
 
 ## Linux で検証する
 
-Swift 6.1 以上と Python 3 を使います。プッシュと PR では Linux CI が次の検証を実行します。
+Swift 6.1 以上、Python 3.12、C++17、CMake、curl、tar、patch を使います。最初のビルドでは、固定した版の辞書・モデル・単語ベクトル・評価用ファイルと依存ソースを取得します。ダウンロード用の Python コードはキーボードに組み込みません。プッシュと PR では Linux CI が次を実行します。
 
 ```sh
 bash scripts/check_no_network.sh
 python3 scripts/check_guards.py
+python3 scripts/prepare.py --bench
+bash scripts/check_engine.sh
 swiftc -frontend -parse Keyboard/*.swift MainApp/*.swift
 swift test -c release
+swift build -c release --product ime-bench
+python3 scripts/check_sources.py .build/checkouts/*/Sources
+python3 scripts/check_conversion.py
+python3 scripts/evaluate.py --check-stage1
 ```
 
-外部通信の静的検査はソース内の禁止 API 参照を検出します。配布物は `python3 scripts/check_ipa.py PersonalIME.ipa` で確認できます。新しいビルドが必要なときだけ `gh workflow run build-ipa.yml --ref main` を実行します。
+変換結果は `.bench/stage1/results.jsonl`、採点結果は `.bench/stage1/scores.json` に保存されます。[Stage 1 の比較と追試手順](docs/stage1.md) に旧世代との比較、速度測定、実機での確認項目をまとめています。
+
+外部通信の静的検査はソース内の禁止 API 参照を検出します。配布物は `python3 scripts/check_ipa.py PersonalIME.ipa --engine` で確認できます。新しいビルドが必要なときだけ `gh workflow run build-ipa.yml --ref main` を実行します。
 
 ## 取り込んだコード
 

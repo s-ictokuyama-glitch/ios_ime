@@ -25,13 +25,19 @@ if attrs.get("RequestsOpenAccess") is not True:
 
 violations = 0
 for directory in map(Path, sys.argv[1:]):
-    files = [p for p in directory.rglob("*") if p.suffix.lower() in source_types]
+    files = [directory] if directory.is_file() else [
+        p for p in directory.rglob("*") if p.suffix.lower() in source_types
+    ]
     if not files:
         sys.exit(f"No sources found in {directory}")
     print(f"{directory}: {len(files)} source files")
     for path in files:
         code = path.read_text(encoding="utf-8")
         for match in network.finditer(code):
+            if (path == Path("Engine/Vendor/llama/src/llama-sampling.cpp")
+                    and match[0] == "accept("
+                    and code.startswith("smpl->iface->accept(smpl, token);", match.start() - len("smpl->iface->"))):
+                continue
             line = code.count("\n", 0, match.start()) + 1
             print(f"{path}:{line}: forbidden {match[0]}", file=sys.stderr)
             violations += 1
