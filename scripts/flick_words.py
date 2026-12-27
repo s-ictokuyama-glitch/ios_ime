@@ -43,7 +43,7 @@ def build():
     rows = []
     texts = bytearray()
     for key, terms in sorted(groups.items()):
-        for word, index in sorted(terms, key=lambda item: (-terms[item], item))[:8]:
+        for word, index in sorted(terms, key=lambda item: (-terms[item], item)):
             rows.append((key, index, len(texts)))
             texts.extend(word.encode())
     if not rows:

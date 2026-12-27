@@ -94,22 +94,26 @@ struct FlickWords {
             }
             var threshold = max(minimum, original + 0.20)
             guard threshold < 1 else { return nil }
-            var best: (row: Int, key: UInt64, position: Int)?
+            var best: (row: Int, id: Int, key: UInt64, position: Int)?
             input.variants { key, position, penalty in
                 lookup(key) { row, id in
                     guard let vector = vectors.offset(id), !context.contains(vector) else { return }
                     let score = vectors.affinity(vector, context) - penalty
                     if score > threshold {
                         threshold = score
-                        best = (row, key, position)
+                        best = (row, id, key, position)
                     }
                 }
             }
             guard let best, let word = text(at: best.row), word != surface else { return nil }
-            return ReadingCorrection(reading: KanaKey.decode(best.key), utf16Offset: best.position, surface: word)
+            var key = best.key
+            lookup(input.value, limit: count) { _, id in
+                if id == best.id { key = input.value }
+            }
+            return ReadingCorrection(reading: KanaKey.decode(key), utf16Offset: best.position, surface: word)
         }
 
-        func lookup(_ key: UInt64, visit: (Int, Int) -> Void) {
+        func lookup(_ key: UInt64, limit: Int = 8, visit: (Int, Int) -> Void) {
             var low = 0
             var high = count
             while low < high {
@@ -117,7 +121,7 @@ struct FlickWords {
                 let value = bytes.loadUnaligned(fromByteOffset: Self.rowStart(mid), as: UInt64.self)
                 if value < key { low = mid + 1 } else { high = mid }
             }
-            for row in low..<min(low + 8, count) {
+            for row in low..<min(low + limit, count) {
                 let offset = Self.rowStart(row)
                 guard bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self) == key else { break }
                 visit(row, Int(bytes.loadUnaligned(fromByteOffset: offset + Self.vectorField, as: UInt32.self)))

@@ -21,6 +21,7 @@ struct ResultRow: Encodable {
     let candidates: [String]
     let modelText: String
     let correctedReading: String?
+    let highlightedReading: String?
     let correctionOffset: Int?
     let primary: String
     let primaryNS: Int64
@@ -34,11 +35,13 @@ struct ResultRow: Encodable {
     let commitNS: Int64?
 
     init(id: String, primary: String, candidates: [String], result: Inference,
-         first: Duration, display: Duration, strokes: [Duration]? = nil, commit: Duration? = nil) {
+         first: Duration, display: Duration, strokes: [Duration]? = nil, commit: Duration? = nil,
+         highlightedReading: String? = nil) {
         self.id = id
         self.candidates = candidates
         modelText = result.modelText
         correctedReading = result.correction?.reading
+        self.highlightedReading = highlightedReading
         correctionOffset = result.correction?.utf16Offset
         self.primary = primary
         primaryNS = first.ns
@@ -67,7 +70,8 @@ enum CLI {
         if replay {
             let run = try await SessionReplay(request, using: converter, live: live)
             return ResultRow(id: input.id, primary: run.primary, candidates: run.candidates, result: run.result,
-                             first: run.first, display: run.display, strokes: run.strokes, commit: run.commit)
+                             first: run.first, display: run.display, strokes: run.strokes, commit: run.commit,
+                             highlightedReading: run.highlightedReading)
         }
         #else
         if replay { fail("--replay requires Linux") }

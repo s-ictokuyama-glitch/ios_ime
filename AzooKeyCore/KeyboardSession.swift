@@ -100,6 +100,20 @@ final class KeyboardSession {
         return correction
     }
 
+    var readingHighlight: (text: String, range: NSRange, edit: String, spoken: String)? {
+        guard let correction = readingCorrection else { return nil }
+        let range = NSRange(location: correction.utf16Offset, length: 1)
+        let fixed = (correction.reading as NSString).substring(with: range)
+        let spoken = reading + "、誤打鍵補正、" + correction.reading
+        if readingCursor < correction.reading.utf16.count {
+            let gap = NSRange(location: range.location, length: 0)
+            let text = (reading as NSString).replacingCharacters(in: gap, with: "│")
+            return (text, range, "＋" + fixed, spoken)
+        }
+        let before = (reading as NSString).substring(with: range)
+        return (reading, range, before + " → " + fixed, spoken)
+    }
+
     var personal: PersonalData { store.data }
     var location: StorageLocation? { store.location }
     var storageState: StorageState { store.state }

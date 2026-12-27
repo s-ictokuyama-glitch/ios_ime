@@ -65,8 +65,12 @@ public struct Inference: Sendable {
 
     mutating func reorder(_ request: ConversionRequest, using associations: WordAssociations) {
         text = associations.preferred(modelText, alternatives: request.primary, left: request.left)
-        correction = associations.correction(request.reading, surface: text, left: request.left)
-        if let correction { text = correction.surface }
+        if let match = associations.correction(request.reading, surface: text, left: request.left) {
+            text = match.surface
+            if match.reading != request.reading && !request.primary.contains(text) {
+                correction = match
+            }
+        }
     }
 
     public func candidates(from primary: [String]) -> [String] {

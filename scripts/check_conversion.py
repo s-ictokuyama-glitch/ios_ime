@@ -95,14 +95,20 @@ def check_flicks():
     for row in convert(keep):
         if "correctedReading" in row or "correctionOffset" in row:
             raise ValueError(f"unexpected flick correction: {row}")
-    live = inputs[:3] + inputs[-3:]
+    persimmon, = convert([{"id": "fruit", "reading": "かき", "left": "秋に赤く実る果物の"}], live=True)
+    if (persimmon["candidates"][0] != "柿" or "correctedReading" in persimmon
+            or "correctionOffset" in persimmon):
+        raise ValueError(f"wrong reading for a matching surface: {persimmon}")
+    live = inputs[:3] + [inputs[5]] + inputs[-3:]
     for row in convert(live, live=True):
         reading, _, fixed, offset, surface = changes[int(row["id"])]
+        highlighted = reading[:offset] + "│" + reading[offset:] if len(fixed) > len(reading) else reading
         if (row["primaryNS"] < 180_000_000 or row["commitNS"] < row["contextNS"]
+                or row.get("highlightedReading") != highlighted
                 or row["candidates"][0] != surface or row.get("correctedReading") != fixed
                 or row.get("correctionOffset") != offset or len(row["strokesNS"]) != len(reading)):
             raise ValueError(f"live conversion or reading display failed: {row}")
-    print(len(changes), "corrected readings and", len(keep), "unchanged readings passed")
+    print(len(changes), "corrected readings and", len(keep) + 1, "unchanged readings passed")
 
 
 def check_scores():

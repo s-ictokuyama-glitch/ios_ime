@@ -29,18 +29,14 @@ final class ReadingBar {
         stage.accessibilityValue = phase.rawValue
         stage.textColor = phase == .refined ? .systemBlue : .secondaryLabel
         let reading = session?.reading ?? ""
-        guard let correction = session?.readingCorrection else {
+        guard let highlight = session?.readingHighlight else {
             edit.isHidden = true
             original.show(session?.conversionFailed == true ? "変換できません　" + reading : reading)
             return
         }
         edit.isHidden = false
-        let range = NSRange(location: correction.utf16Offset, length: 1)
-        let inserted = reading.utf16.count < correction.reading.utf16.count
-        let fixed = (correction.reading as NSString).substring(with: range)
-        let before = (reading as NSString).substring(with: range)
-        edit.text = inserted ? "＋" + fixed : before + " → " + fixed
-        original.highlight(reading, range: range, correction: correction.reading)
+        edit.text = highlight.edit
+        original.highlight(highlight.text, range: highlight.range, spoken: highlight.spoken)
     }
 }
 
@@ -76,13 +72,13 @@ private final class ReadingScrollView: UIScrollView {
         setNeedsLayout()
     }
 
-    func highlight(_ text: String, range: NSRange, correction: String) {
+    func highlight(_ text: String, range: NSRange, spoken: String) {
         let value = NSMutableAttributedString(string: text, attributes: [.font: font])
         value.addAttributes([.foregroundColor: UIColor.systemBlue,
                              .font: UIFont.boldSystemFont(ofSize: 17),
                              .underlineStyle: NSUnderlineStyle.single.rawValue], range: range)
         label.attributedText = value
-        accessibilityValue = text + "、誤打鍵補正、" + correction
+        accessibilityValue = spoken
         focus = value.attributedSubstring(from: NSRange(location: 0, length: range.location)).size().width
         needsPosition = true
         setNeedsLayout()

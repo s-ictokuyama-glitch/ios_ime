@@ -49,6 +49,7 @@ package struct SessionReplay {
     package let primary: String
     package let candidates: [String]
     package let result: Inference
+    package let highlightedReading: String?
     package let first: Duration
     package let display: Duration
     package let commit: Duration
@@ -118,6 +119,7 @@ package struct SessionReplay {
               session.reading == input.reading, session.readingCorrection?.reading == result.correction?.reading
         else { throw Failure.incompleteConversion }
         candidates = session.candidates
+        highlightedReading = session.readingHighlight?.text
         session.press(.commit)
         commit = last.duration(to: clock.now)
         guard document.marked.isEmpty, document.committed == top else { throw Failure.missingCommit }
