@@ -1,0 +1,7 @@
+.build/
+.audit/
+DerivedData/
+*.xcodeproj/
+*.ipa
+__pycache__/
+.DS_Store

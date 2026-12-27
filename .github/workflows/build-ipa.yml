@@ -1,0 +1,47 @@
+name: Unsigned PersonalIME
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  archive:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v6
+        with:
+          path: |
+            DerivedData/Build/Intermediates.noindex
+            DerivedData/ModuleCache.noindex
+            DerivedData/SourcePackages
+            ~/Library/Caches/org.swift.swiftpm
+          key: ios-26.3-${{ hashFiles('project.yml', 'Package.swift') }}-${{ github.sha }}
+          restore-keys: |
+            ios-26.3-${{ hashFiles('project.yml', 'Package.swift') }}-
+            ios-26.3-
+      - name: Generate the two targets
+        run: |
+          curl -fsSL --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o xcodegen.zip
+          echo '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip' | shasum -a 256 -c -
+          unzip -q xcodegen.zip
+          xcodegen/bin/xcodegen generate
+      - name: Build and inspect the unsigned Release
+        run: |
+          bash scripts/check_no_network.sh
+          xcodebuild -project PersonalIME.xcodeproj -scheme MainApp -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir Payload
+          ditto DerivedData/Build/Products/Release-iphoneos/MainApp.app Payload/MainApp.app
+          ditto -c -k --keepParent --norsrc Payload PersonalIME.ipa
+          python3 scripts/check_ipa.py PersonalIME.ipa
+      - uses: actions/upload-artifact@v7
+        with:
+          name: PersonalIME
+          path: PersonalIME.ipa
+          if-no-files-found: error
+          compression-level: 0
