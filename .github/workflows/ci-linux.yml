@@ -23,9 +23,8 @@ jobs:
             .assets/*.tgz
             .assets/Q8_0.gguf
             .assets/v3.2.gguf
-            .assets/cpu-host
             ~/.cache/org.swift.swiftpm
-          key: linux-zenz-${{ runner.arch }}-${{ hashFiles('scripts/assets.py', 'scripts/zenz-compact.patch', 'scripts/prepare.py', 'Package.resolved') }}
+          key: linux-zenz-inputs-${{ runner.arch }}-${{ hashFiles('scripts/assets.py', 'scripts/zenz-compact.patch', 'scripts/prepare.py', 'Package.resolved') }}
       - name: Build the pinned CPU engine
         run: |
           python3 scripts/prepare.py --bench
