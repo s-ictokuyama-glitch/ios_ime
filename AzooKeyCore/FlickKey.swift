@@ -4,7 +4,7 @@ struct FlickKey: Sendable {
     let isPunctuation: Bool
     let hasClosingBracket: Bool
 
-    init(center: String, left: String, top: String, right: String, bottom: String? = nil) {
+    init(center: String, left: String? = nil, top: String? = nil, right: String? = nil, bottom: String? = nil) {
         self.center = center
         isPunctuation = center == "、"
         hasClosingBracket = right == "」"
@@ -15,6 +15,8 @@ struct FlickKey: Sendable {
         guard let direction else { return center }
         return directions[direction.rawValue]
     }
+
+    var alternatives: String { directions.compactMap { $0 }.joined() }
 
     static let japanese: [[Self]] = [
         [

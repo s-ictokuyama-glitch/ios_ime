@@ -43,6 +43,7 @@ final class KeyboardSettings: UIView {
     private let current = UILabel()
     private let peak = UILabel()
     private let models = UISegmentedControl(items: KeyboardModel.allCases.map(\.title))
+    private let alphabet = UISegmentedControl(items: ["QWERTY", "12キー ABC"])
     private let delayLabel = UILabel()
     private let delay = UISlider()
     private let pages = UISegmentedControl(items: ["変換", "辞書", "保存と復元"])
@@ -58,7 +59,7 @@ final class KeyboardSettings: UIView {
     private var available: Bool { storage == .available }
 
     var onSelect: ((KeyboardModel) -> Void)?
-    var onDelay: (() -> Void)?
+    var onSettingChanged: (() -> Void)?
     var onRestore: ((KeyboardSession) -> Void)?
 
     override init(frame: CGRect) {
@@ -80,6 +81,13 @@ final class KeyboardSettings: UIView {
             guard let self, let model = KeyboardModel(rawValue: models.selectedSegmentIndex) else { return }
             onSelect?(model)
             save("モデルを保存しました")
+        }, for: .valueChanged)
+        alphabet.accessibilityLabel = "英字配列"
+        alphabet.addAction(UIAction { [weak self] _ in
+            guard let self, let style = AlphabetLayout(rawValue: alphabet.selectedSegmentIndex) else { return }
+            session?.setAlphabetLayout(style)
+            onSettingChanged?()
+            save("英字配列を保存しました")
         }, for: .valueChanged)
         delayLabel.font = .monospacedDigitSystemFont(ofSize: 15, weight: .medium)
         delay.accessibilityLabel = "遅延ライブ変換の待ち時間"
@@ -157,6 +165,8 @@ final class KeyboardSettings: UIView {
         scroll.contentOffset = .zero
         models.selectedSegmentIndex = session.personal.model.rawValue
         models.isEnabled = storage != .opening
+        alphabet.selectedSegmentIndex = (session.personal.alphabetLayout ?? .qwerty).rawValue
+        alphabet.isEnabled = storage != .opening
         if available {
             notify(session.location == .shared ? "保存先　App Group" : "保存先　キーボード内")
             if session.saveFailed { notify("保存に失敗しました。JSON をコピーしてください", error: true) }
@@ -178,7 +188,7 @@ final class KeyboardSettings: UIView {
             delay.value = Float(session.personal.delayMilliseconds)
             delay.isEnabled = storage != .opening
             updateDelayLabel()
-            for view in [models, delayLabel, delay, current, peak] { body.addArrangedSubview(view) }
+            for view in [models, alphabet, delayLabel, delay, current, peak] { body.addArrangedSubview(view) }
             note("目標 42 MB 以下　警告 48 MB 以上")
         }
     }
@@ -193,7 +203,7 @@ final class KeyboardSettings: UIView {
         let value = Int(delay.value.rounded())
         guard let session, value != session.personal.delayMilliseconds else { return }
         session.setDelay(milliseconds: value)
-        onDelay?()
+        onSettingChanged?()
         save("待ち時間を保存しました")
     }
 

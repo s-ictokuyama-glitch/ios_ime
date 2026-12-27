@@ -14,6 +14,7 @@ struct PersonalData: Codable, Equatable, Sendable {
 
     private(set) var version = 1
     var model = KeyboardModel.standard
+    var alphabetLayout: AlphabetLayout?
     var delayMilliseconds = 180
     var dictionary: [String: [String]] = [:]
     var pinned: [String: String] = [:]
@@ -65,26 +66,58 @@ struct PersonalData: Codable, Equatable, Sendable {
         }
     }
 
-    mutating func record(reading: String, surface: String, corrected: Bool) {
+    struct RecordChange: Sendable {
+        fileprivate let conversionCount: Int
+        fileprivate let corrections: [Correction]
+        fileprivate var counted: String?
+        fileprivate var evicted: (index: Int, word: String, count: Int)?
+    }
+
+    @discardableResult
+    mutating func record(reading: String, surface: String, corrected: Bool) -> RecordChange {
+        var change = RecordChange(conversionCount: conversionCount, corrections: corrections)
         let canCount = conversionCount < Int.max
         if canCount { conversionCount += 1 }
-        guard Self.validTerm(surface) else { return }
+        guard Self.validTerm(surface) else { return change }
         if corrected, Self.validTerm(reading) {
             if corrections.count == 4 { corrections.removeFirst() }
             corrections.append(Correction(reading: reading, surface: surface))
         }
-        guard canCount else { return }
+        guard canCount else { return change }
+        change.counted = surface
         if let count = unigrams[surface] {
             unigrams[surface] = count + 1
         } else {
             if entries.count == Self.maxUnigrams {
-                unigrams[entries[oldest]] = nil
+                let word = entries[oldest]
+                if let count = unigrams.removeValue(forKey: word) {
+                    change.evicted = (oldest, word, count)
+                }
                 entries[oldest] = surface
                 oldest = (oldest + 1) % Self.maxUnigrams
             } else {
                 entries.append(surface)
             }
             unigrams[surface] = 1
+        }
+        return change
+    }
+
+    mutating func undoRecord(_ change: RecordChange) {
+        conversionCount = change.conversionCount
+        corrections = change.corrections
+        guard let surface = change.counted, let count = unigrams[surface] else { return }
+        if count > 1 {
+            unigrams[surface] = count - 1
+            return
+        }
+        unigrams[surface] = nil
+        if let evicted = change.evicted {
+            oldest = evicted.index
+            entries[oldest] = evicted.word
+            unigrams[evicted.word] = evicted.count
+        } else {
+            entries.removeLast()
         }
     }
 
