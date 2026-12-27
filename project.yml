@@ -49,6 +49,8 @@ targets:
         buildPhase: resources
       - path: .assets/Associations.bin
         buildPhase: resources
+      - path: .assets/FlickWords.bin
+        buildPhase: resources
       - path: .assets/Notices.txt
         buildPhase: resources
     settings:

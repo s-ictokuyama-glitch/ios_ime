@@ -1,17 +1,19 @@
 struct FlickKey: Sendable {
     let center: String
-    let variations: [FlickDirection: String]
+    private let directions: [String?]
+    let isPunctuation: Bool
+    let hasClosingBracket: Bool
 
     init(center: String, left: String, top: String, right: String, bottom: String? = nil) {
         self.center = center
-        let directions: [FlickDirection] = [.left, .top, .right, .bottom]
-        variations = Dictionary(uniqueKeysWithValues: zip(directions, [left, top, right, bottom]))
-            .compactMapValues { $0 }
+        isPunctuation = center == "、"
+        hasClosingBracket = right == "」"
+        directions = [left, top, right, bottom]
     }
 
     func text(for direction: FlickDirection?) -> String? {
         guard let direction else { return center }
-        return variations[direction]
+        return directions[direction.rawValue]
     }
 
     static let japanese: [[Self]] = [

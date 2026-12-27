@@ -12,7 +12,7 @@ private final class ReplayDocument: KeyboardDocument {
         context = DocumentContext(left: input.left, selection: nil, right: input.right)
     }
 
-    func mark(_ text: String) { marked = text }
+    func mark(_ text: String, cursor: Int) { marked = text }
     func commit() {
         committed.append(marked)
         marked = ""
@@ -58,7 +58,8 @@ package struct SessionReplay {
         for row in FlickKey.japanese {
             for key in row {
                 keys[Character(key.center)] = .flick(key, nil)
-                for (direction, text) in key.variations {
+                for direction in FlickDirection.allCases {
+                    guard let text = key.text(for: direction) else { continue }
                     keys[Character(text)] = .flick(key, direction)
                 }
             }
@@ -66,7 +67,7 @@ package struct SessionReplay {
         return keys
     }()
 
-    package init(_ input: ConversionRequest, using converter: OnDeviceConverter) async throws {
+    package init(_ input: ConversionRequest, using converter: OnDeviceConverter, live: Bool) async throws {
         let document = ReplayDocument(input)
         let session = KeyboardSession(document: document, converter: converter, store: Self.store)
         let keys = input.reading.compactMap { Self.keys[$0] }
@@ -81,10 +82,10 @@ package struct SessionReplay {
         var display: ContinuousClock.Instant?
         session.onChange = { [weak session] in
             guard let session, let top = session.candidates.first, document.marked == top else { return }
-            if session.inference == nil {
+            if session.stage == .refining {
                 first = clock.now
                 primary = top
-            } else {
+            } else if session.stage == .refined {
                 display = clock.now
             }
         }
@@ -92,17 +93,34 @@ package struct SessionReplay {
             last = clock.now
             session.press(key)
             strokeTimes.append(last.duration(to: clock.now))
-            guard !document.marked.isEmpty else { throw Failure.missingMark }
+            guard !document.marked.isEmpty, session.stage == .input else { throw Failure.missingMark }
         }
         guard document.marked == input.reading else { throw Failure.missingMark }
-        session.press(.convert)
+        if live {
+            let (events, signal) = AsyncStream<ConversionStage>.makeStream()
+            let record = session.onChange
+            session.onChange = { [weak session] in
+                record?()
+                if let session { signal.yield(session.stage) }
+            }
+            let timeout = Task {
+                try? await Task.sleep(for: .seconds(10))
+                signal.finish()
+            }
+            for await stage in events where stage != .refining { break }
+            timeout.cancel()
+        } else {
+            session.press(.convert)
+        }
         await session.waitForConversion()
         guard let first, let primary, let display, let result = session.inference,
-              !session.conversionFailed, document.marked == result.text else { throw Failure.incompleteConversion }
+              !session.conversionFailed, let top = session.candidates.first, document.marked == top,
+              session.reading == input.reading, session.readingCorrection?.reading == result.correction?.reading
+        else { throw Failure.incompleteConversion }
         candidates = session.candidates
         session.press(.commit)
         commit = last.duration(to: clock.now)
-        guard document.marked.isEmpty, document.committed == result.text else { throw Failure.missingCommit }
+        guard document.marked.isEmpty, document.committed == top else { throw Failure.missingCommit }
         self.first = last.duration(to: first)
         self.display = last.duration(to: display)
         self.primary = primary

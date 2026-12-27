@@ -3,6 +3,7 @@ import Foundation
 struct WordAssociations {
     private let data: Data
     private let count: Int
+    private let flickWords: FlickWords?
     private static let vectorBytes = 154
 
     init(at url: URL) throws {
@@ -10,6 +11,18 @@ struct WordAssociations {
         guard data.count >= 8, data.starts(with: "IME1".utf8) else { throw CocoaError(.fileReadCorruptFile) }
         count = data.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: 4, as: UInt32.self)) }
         guard data.count == 8 + count * (8 + Self.vectorBytes) else { throw CocoaError(.fileReadCorruptFile) }
+        let readings = url.deletingLastPathComponent().appendingPathComponent("FlickWords.bin")
+        do {
+            flickWords = try FlickWords(at: readings, vectorCount: count)
+        } catch CocoaError.fileReadNoSuchFile {
+            flickWords = nil
+        }
+    }
+
+    func correction(_ reading: String, surface: String, left: String) -> ReadingCorrection? {
+        data.withUnsafeBytes { bytes in
+            flickWords?.correction(reading, surface: surface, left: left, vectors: Index(bytes: bytes, count: count))
+        }
     }
 
     func preferred(_ surface: String, alternatives: [String], left: String) -> String {
@@ -49,9 +62,14 @@ struct WordAssociations {
         }
     }
 
-    private struct Index {
+    struct Index {
         let bytes: UnsafeRawBufferPointer
         let count: Int
+
+        func offset(_ index: Int) -> Int? {
+            guard (0..<count).contains(index) else { return nil }
+            return 8 + count * 8 + index * vectorBytes
+        }
 
         private func lookup(_ key: UInt64) -> Int? {
             var low = 0
@@ -59,7 +77,7 @@ struct WordAssociations {
             while low < high {
                 let mid = (low + high) / 2
                 let current = bytes.loadUnaligned(fromByteOffset: 8 + mid * 8, as: UInt64.self)
-                if current == key { return 8 + count * 8 + mid * vectorBytes }
+                if current == key { return offset(mid) }
                 if current < key { low = mid + 1 } else { high = mid }
             }
             return nil
@@ -69,8 +87,8 @@ struct WordAssociations {
             lookup(scalars.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1.value)) &* 1099511628211 })
         }
 
-        func context(in left: String) -> [Int] {
-            let scalars = Array(left.suffix(64).unicodeScalars)
+        func context(in left: String, limit: Int = 64) -> [Int] {
+            let scalars = Array(left.suffix(limit).unicodeScalars)
             var offsets = [Int]()
             var start = 0
             while start < scalars.count {
@@ -95,8 +113,16 @@ struct WordAssociations {
             let inverseNorm = bytes.loadUnaligned(fromByteOffset: word, as: Float.self)
             var best: Float = -1
             for token in context {
-                var dot = 0
-                for i in 4..<vectorBytes {
+                let vectorEnd = 4 + (vectorBytes - 4) / 16 * 16
+                var sums = SIMD16<Int16>.zero
+                for i in stride(from: 4, to: vectorEnd, by: 16) {
+                    let a = SIMD16<Int16>(truncatingIfNeeded: bytes.loadUnaligned(fromByteOffset: word + i, as: SIMD16<UInt8>.self))
+                    let b = SIMD16<Int16>(truncatingIfNeeded: bytes.loadUnaligned(fromByteOffset: token + i, as: SIMD16<UInt8>.self))
+                    sums &+= ((a & 15) &- 8) &* ((b & 15) &- 8)
+                    sums &+= ((a &>> 4) &- 8) &* ((b &>> 4) &- 8)
+                }
+                var dot = Int(sums.wrappedSum())
+                for i in vectorEnd..<vectorBytes {
                     let a = Int(bytes[word + i])
                     let b = Int(bytes[token + i])
                     dot += ((a & 15) - 8) * ((b & 15) - 8) + ((a >> 4) - 8) * ((b >> 4) - 8)

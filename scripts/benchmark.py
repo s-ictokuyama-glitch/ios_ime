@@ -71,6 +71,7 @@ def main():
     parser.add_argument("--before-model", type=Path, default=STANDARD)
     parser.add_argument("--after-model", type=Path, default=STANDARD)
     parser.add_argument("--legacy", action="store_true", help="use greedy decoding without associations for A")
+    parser.add_argument("--live-after", action="store_true", help="let B wait for the real 180 ms timer")
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--cycles", type=int, default=12)
     parser.add_argument("--profile", action="store_true", help="record a separate Linux perf profile for each side")
@@ -80,7 +81,7 @@ def main():
         parser.error("need at least five pairs and one measured cycle")
     commands = {
         "A": dict(weight=args.before_model, binary=args.before, associations=not args.legacy, greedy=args.legacy),
-        "B": dict(weight=args.after_model, binary=args.after),
+        "B": dict(weight=args.after_model, binary=args.after, live=args.live_after),
     }
     directory = args.output
     directory.mkdir(parents=True, exist_ok=True)
@@ -90,7 +91,8 @@ def main():
         "swift": subprocess.check_output(["swift", "--version"], text=True).strip(),
         "cpu": sorted(os.sched_getaffinity(0)), "load": os.getloadavg(),
         "hashes": {str(p): digest(p) for p in
-                   (args.before, args.after, args.before_model, args.after_model, CACHE / "Associations.bin")},
+                   (args.before, args.after, args.before_model, args.after_model,
+                    CACHE / "Associations.bin", CACHE / "FlickWords.bin")},
     }
     (directory / "config.json").write_text(json.dumps(config, default=str, indent=2) + "\n")
     if args.profile:
@@ -101,6 +103,8 @@ def main():
         for arm, command in commands.items():
             rows = convert(inputs, **command, replay=True)
             check_replay(rows)
+            if command.get("live") and any(row["primaryNS"] < 180_000_000 for row in rows):
+                raise ValueError("shortened live conversion delay")
             jsonl(directory / f"{i + 1}-{arm}.jsonl", rows)
             runs.append({"arm": arm, "pair": i + 1, **measure(rows[WARMUP * len(CASES):])})
     jsonl(directory / "runs.jsonl", runs)

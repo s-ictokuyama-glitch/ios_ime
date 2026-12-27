@@ -44,6 +44,7 @@ public struct ConversionRequest: Sendable {
 
 public struct Inference: Sendable {
     public private(set) var text: String
+    public private(set) var correction: ReadingCorrection?
     public let modelText: String
     public let promptTokens: Int
     public let generatedTokens: Int
@@ -64,6 +65,8 @@ public struct Inference: Sendable {
 
     mutating func reorder(_ request: ConversionRequest, using associations: WordAssociations) {
         text = associations.preferred(modelText, alternatives: request.primary, left: request.left)
+        correction = associations.correction(request.reading, surface: text, left: request.left)
+        if let correction { text = correction.surface }
     }
 
     public func candidates(from primary: [String]) -> [String] {
@@ -82,6 +85,7 @@ private extension ComposingCount {
 }
 
 public actor OnDeviceConverter {
+    public static let dictionaryCandidateLimit = 12
     private let directory: URL
     private var weight: URL
     private let associationURL: URL?
@@ -122,7 +126,7 @@ public actor OnDeviceConverter {
             guard candidate.inputable, candidate.composingCount.directCount == input.input.count,
                   !candidate.text.isEmpty, seen.insert(candidate.text).inserted else { continue }
             candidates.append(candidate.text)
-            if candidates.count == 12 { break }
+            if candidates.count == Self.dictionaryCandidateLimit { break }
         }
         if seen.insert(reading).inserted { candidates.append(reading) }
         return candidates
