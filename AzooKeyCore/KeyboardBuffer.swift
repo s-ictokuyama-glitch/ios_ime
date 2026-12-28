@@ -66,8 +66,15 @@ final class ProfileEditor {
         keyboard.setDelay(milliseconds: settings.delayMilliseconds)
     }
 
-    func text(cursor: String = "") -> String {
-        (buffer.context.left ?? "") + buffer.marked + cursor + (buffer.context.right ?? "")
+    private var beforeCursor: String { (buffer.context.left ?? "") + buffer.marked }
+    private var afterCursor: String { buffer.context.right ?? "" }
+
+    func text() -> String { beforeCursor + afterCursor }
+
+    var display: (text: String, range: NSRange, spoken: String) {
+        let left = beforeCursor
+        let right = afterCursor
+        return (left + "│" + right, NSRange(location: left.utf16.count, length: 1), left + "、入力位置、" + right)
     }
 
     func save(to session: KeyboardSession) throws {

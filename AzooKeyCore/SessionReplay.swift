@@ -52,7 +52,7 @@ package struct SessionReplay {
     package init(_ input: ConversionRequest, using converter: OnDeviceConverter, live: Bool) async throws {
         let document = KeyboardBuffer(left: input.left, right: input.right)
         let session = KeyboardSession(document: document, converter: converter, store: Self.store)
-        if session.personal.profile != input.profile { try session.setProfile(input.profile) }
+        try session.setProfile(input.profile)
         let keys = input.reading.compactMap { Self.keys[$0] }
         guard !keys.isEmpty, keys.count == input.reading.count, input.corrections.isEmpty else { throw Failure.unsupportedInput }
         let clock = ContinuousClock()

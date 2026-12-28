@@ -15,12 +15,12 @@ final class DispatchConversionTimer: ConversionTimer {
         case idle, enqueued, scheduled(UInt64)
     }
     private var wakeup = Wakeup.idle
-    private lazy var update = DispatchWorkItem { [weak self] in
+    private lazy var update = DispatchWorkItem { @Sendable [weak self] in
         MainActor.assumeIsolated { self?.fireIfDue() }
     }
     private lazy var source: any DispatchSourceTimer = {
         let source = DispatchSource.makeTimerSource(queue: .main)
-        source.setEventHandler { [weak self] in
+        source.setEventHandler { @Sendable [weak self] in
             MainActor.assumeIsolated { self?.fireIfDue() }
         }
         source.activate()

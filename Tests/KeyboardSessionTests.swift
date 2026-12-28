@@ -1840,9 +1840,16 @@ extension KeyboardSessionTests {
                 if first == nil { first = .now }
             }
         }
-        for _ in 0..<2 {
+        for interrupt in [false, true] {
             first = nil
             session.press(.flick(ka, nil))
+            if interrupt {
+                session.setConversionEnabled(false)
+                try await Task.sleep(for: .milliseconds(100))
+                #expect(first == nil)
+                #expect(document.marked == "か")
+                session.setConversionEnabled(true)
+            }
             let last = ContinuousClock.now
             session.press(.flick(na, nil))
             let end = last.advanced(by: .seconds(3))

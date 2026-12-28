@@ -2,8 +2,9 @@ import UIKit
 
 @MainActor
 final class ProfileBar: UIStackView {
-    let text = UILabel()
+    let text = KeyboardTextScrollView(frame: .zero)
     var finish: ((Bool) -> Void)?
+    private let caption = UILabel()
     private let warning = UILabel()
     private weak var editor: ProfileEditor?
     private var rejectedValue: String?
@@ -11,9 +12,9 @@ final class ProfileBar: UIStackView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         spacing = 4
-        text.font = .systemFont(ofSize: 16, weight: .semibold)
-        text.lineBreakMode = .byTruncatingHead
-        text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        caption.font = .systemFont(ofSize: 12, weight: .semibold)
+        caption.isAccessibilityElement = false
+        caption.setContentHuggingPriority(.required, for: .horizontal)
         warning.font = .systemFont(ofSize: 12)
         warning.textColor = .systemRed
         warning.adjustsFontSizeToFitWidth = true
@@ -21,7 +22,9 @@ final class ProfileBar: UIStackView {
         warning.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         warning.setContentHuggingPriority(.defaultHigh, for: .vertical)
         warning.isHidden = true
-        let field = UIStackView(arrangedSubviews: [text, warning])
+        let row = UIStackView(arrangedSubviews: [caption, text])
+        row.spacing = 4
+        let field = UIStackView(arrangedSubviews: [row, warning])
         field.axis = .vertical
         addArrangedSubview(field)
         for save in [false, true] {
@@ -45,8 +48,11 @@ final class ProfileBar: UIStackView {
             warning.isHidden = true
         }
         self.editor = editor
-        guard let editor else { text.text = nil; return }
-        text.text = editor.field.rawValue + "　" + editor.text(cursor: "│")
+        caption.text = editor?.field.rawValue
+        text.accessibilityLabel = caption.text
+        guard let editor else { text.show(""); return }
+        let display = editor.display
+        text.highlight(display.text, range: display.range, spoken: display.spoken)
     }
 
     func showError(_ message: String) {

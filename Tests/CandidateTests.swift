@@ -651,6 +651,26 @@ extension KeyboardSessionTests {
         #expect(keyboard.reading.isEmpty)
     }
 
+    @Test func longProfileShowsTheInsertionPointEvenBesideAnotherBarAndEmoji() throws {
+        let session = KeyboardSession(document: Document())
+        let left = "│👩🏼‍💻"
+        let right = String(repeating: "例", count: 35)
+        try session.setProfile(.init(preference: left + right))
+        let editor = ProfileEditor(field: .preference, settings: session.personal, converter: nil)
+        editor.keyboard.beginTrackpad()
+        _ = editor.keyboard.dragTrackpad(from: .zero, to: CGPoint(x: -9 * right.count, y: 0))
+        #expect(editor.display.text == left + "│" + right)
+        #expect(editor.display.range == NSRange(location: left.utf16.count, length: 1))
+        editor.keyboard.endTrackpad()
+
+        editor.keyboard.press(.flick(ka, nil))
+        #expect(editor.display.text == left + "か│" + right)
+        #expect(editor.display.range == NSRange(location: (left + "か").utf16.count, length: 1))
+        #expect(editor.display.spoken == left + "か、入力位置、" + right)
+        try editor.save(to: session)
+        #expect(session.personal.profile.preference == left + "か" + right)
+    }
+
     @Test func profileEditingHandlesTheCursorAndRetryAfterInvalidInput() throws {
         let document = Document()
         let session = KeyboardSession(document: document)
@@ -659,7 +679,7 @@ extension KeyboardSessionTests {
         editor.keyboard.beginTrackpad()
         editor.keyboard.moveCursor(by: -1)
         editor.keyboard.endTrackpad()
-        #expect(editor.text(cursor: "|") == "文|👩🏼‍💻")
+        #expect(editor.display.text == "文│👩🏼‍💻")
         editor.keyboard.press(.literal("体"))
         editor.keyboard.press(.literal("\u{EE06}"))
         #expect(throws: (any Error).self) { try editor.save(to: session) }

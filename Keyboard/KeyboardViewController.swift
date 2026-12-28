@@ -314,6 +314,7 @@ final class KeyboardViewController: UIInputViewController {
         sendingKey = true
         defer { sendingKey = false }
         let next = session.dragTrackpad(from: anchor, to: point)
+        if next != anchor, let editor { profileBar.show(editor) }
         return session.isTrackingCursor ? next : nil
     }
 
