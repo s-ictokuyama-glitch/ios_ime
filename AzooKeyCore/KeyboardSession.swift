@@ -389,7 +389,6 @@ final class KeyboardSession {
     }
 
     func restore(_ bytes: Data) async throws {
-        lastCommit = nil
         let interrupted = conversion.active || pendingResult != nil
         if interrupted || pressedCandidate != nil { cancelConversion() }
         let previous = generation

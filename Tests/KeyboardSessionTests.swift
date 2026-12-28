@@ -356,6 +356,71 @@ struct KeyboardSessionTests {
         #expect(next.personal == session.personal)
     }
 
+    @Test(arguments: [false, true])
+    func failedRestorePreservesUndo(writeFails: Bool) async throws {
+        let disk = MemoryStorage()
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: Converter())
+        try await session.openStorage(shared: nil, local: disk)
+        let empty = try await session.backup()
+        await convertKana(session)
+        session.press(.select("香奈"))
+        session.press(.commit)
+        try await session.flush()
+        #expect(session.canUndo)
+        disk.allowWrites(!writeFails)
+        let bytes = writeFails ? empty : Data("{".utf8)
+        await #expect(throws: (any Error).self) { try await session.restore(bytes) }
+        let canUndo = session.canUndo
+        try #require(canUndo)
+        session.press(.modify(nil))
+        #expect(document.marked == "かな")
+        #expect(document.left == "左")
+        #expect(session.personal.corrections.isEmpty)
+        #expect(session.personal.conversionCount == 0)
+    }
+
+    @Test(arguments: [true, false])
+    func undoDuringRestoreLeavesImportedHistoryIntact(writesAllowed: Bool) async throws {
+        let source = KeyboardSession(document: Document(), converter: Converter())
+        await convertKana(source)
+        source.press(.select("加奈"))
+        source.press(.commit)
+        let backup = try await source.backup()
+
+        let disk = MemoryStorage()
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: Converter())
+        try await session.openStorage(shared: nil, local: disk)
+        await convertKana(session)
+        session.press(.select("香奈"))
+        session.press(.commit)
+        try await session.flush()
+        disk.allowWrites(writesAllowed)
+        disk.onNextWrite {
+            let done = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                session.press(.modify(nil))
+                done.signal()
+            }
+            #expect(done.wait(timeout: .now() + 3) == .success)
+        }
+        if writesAllowed {
+            try await session.restore(backup)
+        } else {
+            await #expect(throws: (any Error).self) { try await session.restore(backup) }
+            disk.allowWrites(true)
+        }
+        #expect(document.marked == "かな")
+        #expect(document.left == "左")
+        try await session.flush()
+        let next = KeyboardSession(document: Document())
+        try await next.openStorage(shared: nil, local: disk)
+        #expect(next.personal == session.personal)
+        #expect(next.personal.corrections.map(\.surface) == (writesAllowed ? ["加奈"] : []))
+        #expect(next.personal.conversionCount == (writesAllowed ? 1 : 0))
+    }
+
     @Test func failedWriteIsRetriedAndCannotReplaceGoodData() async throws {
         let disk = MemoryStorage()
         let session = KeyboardSession(document: Document())
