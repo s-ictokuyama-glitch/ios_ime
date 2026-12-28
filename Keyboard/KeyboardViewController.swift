@@ -69,10 +69,15 @@ final class KeyboardViewController: UIInputViewController {
     private let choices = CandidateScrollView()
     private let candidateRow = UIStackView()
     private let convertButton = UIButton(type: .system)
+    private let gear = UIButton(type: .system)
+    private let profileBar = ProfileBar(frame: .zero)
+    private var editor: ProfileEditor?
+    private var candidateMenu: CandidateMenu?
     private lazy var panel = KeyboardPanel(owner: self)
     private let toolbar = UIStackView()
     private var documentID: UUID?
     private var session: KeyboardSession?
+    private var active: KeyboardSession? { editor?.keyboard ?? session }
     private var sendingKey = false
 
     override func viewDidLoad() {
@@ -81,6 +86,10 @@ final class KeyboardViewController: UIInputViewController {
 
         choices.showsHorizontalScrollIndicator = false
         choices.delaysContentTouches = false
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(holdCandidate(_:)))
+        hold.minimumPressDuration = 0.35
+        hold.cancelsTouchesInView = false
+        choices.addGestureRecognizer(hold)
         candidateRow.spacing = 4
         candidateRow.translatesAutoresizingMaskIntoConstraints = false
         choices.addSubview(candidateRow)
@@ -92,14 +101,16 @@ final class KeyboardViewController: UIInputViewController {
             candidateRow.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             candidateRow.heightAnchor.constraint(equalTo: choices.frameLayoutGuide.heightAnchor)
         ])
-        let gear = UIButton(type: .system)
         gear.setImage(UIImage(systemName: "gearshape"), for: .normal)
         gear.accessibilityLabel = "キーボード設定"
         gear.addAction(UIAction { [weak self] _ in
-            guard let self, let session else { return }
+            guard let self, let session, editor == nil, candidateMenu == nil else { return }
+            session.cancelCandidatePress()
             settings.show(session: session, fullAccess: hasFullAccess)
         }, for: .touchUpInside)
         settings.onSelect = { [weak self] model in self?.changeModel(model) }
+        settings.onEditProfile = { [weak self] in self?.editProfile($0) }
+        profileBar.finish = { [weak self] in self?.finishEditing(save: $0) }
         settings.onSettingChanged = { [weak self] in self?.refresh() }
         settings.onRestore = { [weak self] source in
             guard let self else { return }
@@ -110,7 +121,7 @@ final class KeyboardViewController: UIInputViewController {
         for item in [choices, convert, gear] { toolbar.addArrangedSubview(item) }
         toolbar.spacing = 6
 
-        let keyboard = UIStackView(arrangedSubviews: [readingBar.view, toolbar, panel])
+        let keyboard = UIStackView(arrangedSubviews: [profileBar, readingBar.view, toolbar, panel])
         keyboard.axis = .vertical
         keyboard.spacing = 4
         keyboard.translatesAutoresizingMaskIntoConstraints = false
@@ -120,12 +131,15 @@ final class KeyboardViewController: UIInputViewController {
         let guide = view.safeAreaLayoutGuide
         let height = view.heightAnchor.constraint(equalToConstant: 296)
         height.priority = .defaultHigh
+        let profileHeight = profileBar.heightAnchor.constraint(equalToConstant: 44)
+        let gearWidth = gear.widthAnchor.constraint(equalToConstant: 44)
+        profileHeight.priority = .defaultHigh
+        gearWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            height,
+            height, profileHeight, gearWidth,
             readingBar.view.heightAnchor.constraint(equalToConstant: 26),
             toolbar.heightAnchor.constraint(equalToConstant: 42),
             convert.widthAnchor.constraint(equalToConstant: 60),
-            gear.widthAnchor.constraint(equalToConstant: 44),
             settings.topAnchor.constraint(equalTo: guide.topAnchor),
             settings.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
             settings.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
@@ -147,6 +161,7 @@ final class KeyboardViewController: UIInputViewController {
             storageReady = true
             if session.storageState == .available { changeModel(session.personal.model) }
             session.setConversionEnabled(conversionReady)
+            editor?.keyboard.setConversionEnabled(conversionReady)
             settings.render()
             refresh()
         }
@@ -180,6 +195,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        discardOverlays()
         panel.reset()
         panel.prepareFeedback(fullAccess: false)
         settings.hide()
@@ -197,6 +213,7 @@ final class KeyboardViewController: UIInputViewController {
         let id = textDocumentProxy.documentIdentifier
         guard documentID != id else { return }
         documentID = id
+        discardOverlays()
         session?.detach()
         panel.reset()
         settings.hide()
@@ -213,11 +230,54 @@ final class KeyboardViewController: UIInputViewController {
         sendingKey = previous
     }
 
+    private func discardOverlays() {
+        candidateMenu?.removeFromSuperview()
+        candidateMenu = nil
+        editor?.keyboard.detach()
+        editor = nil
+    }
+
+    private func editProfile(_ field: ProfileField) {
+        updateDocument()
+        guard let session, !settings.isHidden, editor == nil else { return }
+        let editor = ProfileEditor(field: field, settings: session.personal, converter: Self.converter)
+        editor.keyboard.setConversionEnabled(conversionReady)
+        editor.keyboard.onChange = { [weak self] in self?.refresh() }
+        panel.reset()
+        settings.hide()
+        self.editor = editor
+        refresh()
+        UIAccessibility.post(notification: .screenChanged, argument: profileBar.text)
+    }
+
+    private func finishEditing(save: Bool) {
+        updateDocument()
+        guard let editor, let session else { return }
+        if save {
+            do {
+                try editor.save(to: session)
+            } catch PersonalData.Invalid.settings {
+                profileBar.showError("空白のみ・制御文字不可。128バイトまで")
+                return
+            } catch {
+                profileBar.showError("設定を保存できません")
+                return
+            }
+        }
+        discardOverlays()
+        panel.reset()
+        settings.show(session: session, fullAccess: hasFullAccess)
+        if save { settings.save("個人プロファイルを保存しました") }
+        refresh()
+        UIAccessibility.post(notification: .screenChanged, argument: nil)
+    }
+
     private func changeModel(_ model: KeyboardModel) {
         session?.useModel(model)
         guard model != Self.model else { refresh(); return }
         Self.model = model
         session?.setConversionEnabled(false)
+        editor?.keyboard.setConversionEnabled(false)
         modelChange?.cancel()
         modelChange = Task { [weak self] in
             guard !Task.isCancelled else { return }
@@ -225,6 +285,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self, !Task.isCancelled else { return }
             modelChange = nil
             session?.setConversionEnabled(conversionReady)
+            editor?.keyboard.setConversionEnabled(conversionReady)
             refresh()
         }
         refresh()
@@ -235,17 +296,21 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     func press(_ key: Keycap, flick: FlickDirection?, shifted: Bool) {
+        if case .enter = key, editor?.keyboard.reading.isEmpty == true {
+            finishEditing(save: true)
+            return
+        }
         operate { $0.press(key, flick: flick, shifted: shifted) }
     }
 
     func beginTrackpad() -> Bool {
         operate { $0.beginTrackpad() }
-        return session?.isTrackingCursor == true
+        return active?.isTrackingCursor == true
     }
 
     func dragTrackpad(from anchor: CGPoint, to point: CGPoint) -> CGPoint? {
         updateDocument()
-        guard let session, session.isTrackingCursor else { return nil }
+        guard let session = active, session.isTrackingCursor else { return nil }
         sendingKey = true
         defer { sendingKey = false }
         let next = session.dragTrackpad(from: anchor, to: point)
@@ -253,13 +318,14 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     func endTrackpad() {
-        session?.endTrackpad()
+        active?.endTrackpad()
         refresh()
     }
 
     private func operate(_ action: (KeyboardSession) -> Void) {
+        let target = active
         updateDocument()
-        guard let session else { return }
+        guard let session = active, target === session, settings.isHidden, candidateMenu == nil else { return }
         sendingKey = true
         action(session)
         sendingKey = false
@@ -267,10 +333,19 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func refresh() {
+        let session = active
+        if let menu = candidateMenu, session?.pressedCandidate != menu.surface || session?.reading != menu.reading {
+            menu.removeFromSuperview()
+            candidateMenu = nil
+        }
+        if editor != nil || !profileBar.isHidden {
+            profileBar.show(editor)
+            gear.isHidden = editor != nil
+        }
         let text = session?.reading ?? ""
         readingBar.show(session)
         convertButton.isEnabled = !text.isEmpty && conversionReady
-        if let session { panel.show(session) }
+        if let session { panel.show(session, editingProfile: editor != nil) }
         toolbar.isUserInteractionEnabled = session?.isTrackingCursor != true
         let candidates = session?.candidates ?? []
         if session?.pressedCandidate != nil { return }
@@ -282,13 +357,27 @@ final class KeyboardViewController: UIInputViewController {
             label.font = .systemFont(ofSize: 12)
             candidateRow.addArrangedSubview(label)
         }
-        let selected = session?.selectedCandidate ?? candidates.first
+        let selected = session?.currentCandidate
+        let pinned = candidates.isEmpty ? nil : session?.personal.activePin(for: text)
         for candidate in candidates {
             let control = button(candidate, key: .select(candidate))
             control.addAction(UIAction { [weak session] _ in session?.beginCandidatePress(candidate) }, for: .touchDown)
-            control.addAction(UIAction { [weak session] _ in session?.cancelCandidatePress() },
-                              for: [.touchCancel, .touchUpOutside])
+            control.addAction(UIAction { [weak self, weak session] _ in
+                guard self?.candidateMenu == nil else { return }
+                session?.cancelCandidatePress()
+            }, for: [.touchCancel, .touchUpOutside])
+            if editor == nil {
+                control.accessibilityCustomActions = [UIAccessibilityCustomAction(name: "候補の操作") { [weak self, weak session] _ in
+                    guard let self, let session, session === self.session else { return false }
+                    return presentMenu(for: candidate)
+                }]
+            }
             control.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+            if pinned == candidate {
+                control.setImage(UIImage(systemName: "pin.fill"), for: .normal)
+                control.tintColor = selected == candidate ? .white : .systemBlue
+                control.accessibilityLabel = candidate + "、先頭固定"
+            }
             if selected == candidate {
                 control.backgroundColor = .systemBlue
                 control.setTitleColor(.white, for: .normal)
@@ -299,6 +388,74 @@ final class KeyboardViewController: UIInputViewController {
         if session?.selectedCandidate == nil { choices.contentOffset = .zero }
     }
 
+    @objc private func holdCandidate(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let surface = session?.pressedCandidate else { return }
+        _ = presentMenu(for: surface)
+    }
+
+    private func presentMenu(for surface: String) -> Bool {
+        let source = session
+        updateDocument()
+        guard let session, source === session, editor == nil, settings.isHidden,
+              candidateMenu == nil, session.candidates.contains(surface) else { return false }
+        session.beginCandidatePress(surface)
+        let menu = CandidateMenu(session: session, surface: surface)
+        menu.choose = { [weak self, weak menu] action in
+            guard let self, let menu else { return }
+            choose(action, from: menu)
+        }
+        candidateMenu = menu
+        menu.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(menu)
+        let guide = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            menu.topAnchor.constraint(equalTo: guide.topAnchor),
+            menu.bottomAnchor.constraint(equalTo: guide.bottomAnchor),
+            menu.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            menu.trailingAnchor.constraint(equalTo: guide.trailingAnchor)
+        ])
+        UIAccessibility.post(notification: .screenChanged, argument: nil)
+        return true
+    }
+
+    private func choose(_ action: KeyboardSession.CandidateAction?, from menu: CandidateMenu) {
+        updateDocument()
+        guard candidateMenu === menu, let session, session.reading == menu.reading,
+              session.pressedCandidate == menu.surface else { return }
+        if let action {
+            do {
+                try session.apply(action, to: menu.surface, for: menu.reading)
+            } catch PersonalData.Invalid.limit {
+                menu.showError("登録上限です。ほかの設定を解除してください")
+                return
+            } catch {
+                if session.pressedCandidate == nil { refresh() }
+                else { menu.showError("候補と保存先を確認してください") }
+                return
+            }
+            Task { [weak self] in
+                do {
+                    try await session.flush()
+                } catch {
+                    guard let self, self.session === session else { return }
+                    if let candidateMenu {
+                        candidateMenu.showError("前の変更を保存できませんでした")
+                    } else if editor != nil {
+                        profileBar.showError("前の変更を保存できませんでした")
+                    } else {
+                        settings.show(session: session, fullAccess: hasFullAccess)
+                    }
+                }
+            }
+        } else {
+            menu.removeFromSuperview()
+            candidateMenu = nil
+            session.cancelCandidatePress()
+            refresh()
+        }
+        UIAccessibility.post(notification: .screenChanged, argument: nil)
+    }
+
     private func button(_ title: String, key: KeyboardSession.Key, control: UIButton = UIButton(type: .system)) -> UIButton {
         control.setTitle(title, for: .normal)
         control.setTitleColor(.label, for: .normal)
@@ -306,7 +463,10 @@ final class KeyboardViewController: UIInputViewController {
         control.backgroundColor = .systemFill
         control.layer.cornerRadius = 7
         control.addAction(UIAction { [weak self] _ in self?.panel.feedback() }, for: .touchDown)
-        control.addAction(UIAction { [weak self] _ in self?.press(key) }, for: .touchUpInside)
+        control.addAction(UIAction { [weak self, weak control] _ in
+            guard control?.superview != nil else { return }
+            self?.press(key)
+        }, for: .touchUpInside)
         return control
     }
 }

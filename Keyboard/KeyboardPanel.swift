@@ -8,6 +8,7 @@ final class KeyboardPanel: UIView {
     private var page: KeyboardPage?
     private var canUndo = false
     private var composing = false
+    private var editingProfile = false
     private var shifted = false
     private var haptics: UIImpactFeedbackGenerator?
     private var dragOrigin: CGPoint? {
@@ -60,13 +61,14 @@ final class KeyboardPanel: UIView {
         }
     }
 
-    func show(_ session: KeyboardSession) {
+    func show(_ session: KeyboardSession, editingProfile: Bool) {
         if dragOrigin != nil && !session.isTrackingCursor { dragOrigin = nil }
         let next = session.page
         let changed = page != next
         let undo = session.canUndo
         let pending = !session.reading.isEmpty
-        guard changed || pending != composing || undo != canUndo else { return }
+        guard changed || pending != composing || undo != canUndo || editingProfile != self.editingProfile else { return }
+        self.editingProfile = editingProfile
         canUndo = undo
         composing = pending
         if changed {
@@ -100,7 +102,8 @@ final class KeyboardPanel: UIView {
             default: if !all { continue }
             }
             button.isHidden = false
-            button.configure(slot.cap, shifted: shifted, canUndo: canUndo, composing: composing)
+            button.configure(slot.cap, shifted: shifted, canUndo: canUndo, composing: composing,
+                             saveOnReturn: editingProfile && !composing)
         }
     }
 
@@ -125,6 +128,7 @@ final class KeyboardPanel: UIView {
     }
 
     func reset() {
+        for button in buttons { button.discardTouch() }
         page = nil
         cancelTrackpad()
     }

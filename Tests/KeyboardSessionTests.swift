@@ -3,7 +3,7 @@ import KanaKanjiConverterModule
 import Testing
 @testable import AzooKeyCore
 
-private final class MemoryStorage: StorageContainer, @unchecked Sendable {
+final class MemoryStorage: StorageContainer, @unchecked Sendable {
     enum Failure: Error { case unavailable }
     private let lock = NSLock()
     private var bytes: Data?
@@ -53,7 +53,7 @@ private final class MemoryStorage: StorageContainer, @unchecked Sendable {
     }
 }
 
-private actor Converter: KeyboardConverter {
+actor Converter: KeyboardConverter {
     enum Failure: Error { case unavailable }
 
     private(set) var requests: [ConversionRequest] = []
@@ -86,7 +86,7 @@ private actor Converter: KeyboardConverter {
 }
 
 @MainActor
-private final class Document: KeyboardDocument {
+final class Document: KeyboardDocument {
     var left = "左"
     var marked = ""
     var right = "右"
@@ -140,8 +140,8 @@ private final class Document: KeyboardDocument {
 
 @MainActor
 struct KeyboardSessionTests {
-    private let ka = FlickKey.japanese[0][1]
-    private let na = FlickKey.japanese[1][1]
+    let ka = FlickKey.japanese[0][1]
+    let na = FlickKey.japanese[1][1]
     private let wa = FlickKey.japanese[3][0]
 
     @Test func repeatedTapsStayMarkedUntilCommit() {
@@ -223,7 +223,7 @@ struct KeyboardSessionTests {
         #expect(document.text == "左か な\n右")
     }
 
-    private func convertKana(_ session: KeyboardSession) async {
+    func convertKana(_ session: KeyboardSession) async {
         session.press(.flick(ka, nil))
         session.press(.flick(na, nil))
         session.press(.convert)
@@ -656,7 +656,7 @@ struct KeyboardSessionTests {
 }
 
 @MainActor
-private final class ManualTimer: ConversionTimer {
+final class ManualTimer: ConversionTimer {
     var onFire: (@MainActor () -> Void)?
     private var now = 0
     private var deadline: Int?
@@ -1752,7 +1752,7 @@ extension KeyboardSessionTests {
     }
 }
 
-private actor EmojiConverter: KeyboardConverter {
+actor EmojiConverter: KeyboardConverter {
     func primary(_ reading: String) -> [String] { ["🍣", "かな"] }
 
     func refine(_ request: ConversionRequest) async throws -> Inference {

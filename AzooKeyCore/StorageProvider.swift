@@ -1,4 +1,5 @@
 import Foundation
+import KanaKanjiConverterModule
 
 enum StorageLocation: Sendable, Equatable {
     case shared, local
@@ -142,6 +143,7 @@ final class PersonalStore {
     private(set) var location: StorageLocation?
     private(set) var saveFailed = false
     private(set) var restoreGeneration = 0
+    private(set) var inferenceRevision = 0
     var state: StorageState {
         if loadError != nil { return .unavailable }
         return location == nil ? .opening : .available
@@ -164,8 +166,9 @@ final class PersonalStore {
         if waitForStorage { startupEdits = [] }
     }
 
-    func checkCanEditDictionary() throws {
+    func checkCanEdit() throws {
         if startupEdits != nil || restores > 0 { throw EditingError.busy }
+        if let loadError { throw loadError }
     }
 
     @discardableResult
@@ -201,6 +204,11 @@ final class PersonalStore {
         apply { data, _ in edit(&data) }
     }
 
+    func setProfile(_ value: PersonalProfile) {
+        inferenceRevision &+= 1
+        update { $0.profile = value }
+    }
+
     func record(reading: String, surface: String, corrected: Bool) -> Int {
         recordID &+= 1
         apply { [recordID] data, last in
@@ -215,6 +223,14 @@ final class PersonalStore {
             guard let record = last, record.id == id else { return }
             data.undoRecord(record.change)
             last = nil
+        }
+    }
+
+    func forget(reading: String, surface: String) {
+        inferenceRevision &+= 1
+        apply { data, last in
+            data.forget(reading: reading, surface: surface)
+            last?.change.forget(reading: reading, surface: surface)
         }
     }
 
@@ -285,6 +301,7 @@ final class PersonalStore {
     }
 
     private func replace(_ value: PersonalData, replaying edits: some Sequence<Edit>) {
+        inferenceRevision &+= 1
         data = value
         lastRecord = nil
         for edit in edits { edit(&data, &lastRecord) }

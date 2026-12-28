@@ -64,6 +64,27 @@ def check_context(weight):
     print(weight.name, "context, correction records and session replay passed")
 
 
+def check_profile(weight):
+    bridge = {"profile": "土木工学", "topic": "橋梁と河川", "style": "丁寧語", "preference": "橋を使う"}
+    chopsticks = {"profile": "料理人", "topic": "食器とご飯", "style": "丁寧語", "preference": "箸を使う"}
+    long_context = {"left": "🦠" * 40, "right": "👩🏼‍💻" * 40}
+    inputs = [
+        {"id": "initial"},
+        {"id": "bridge", "profile": bridge},
+        {"id": "chopsticks", "profile": chopsticks},
+        {"id": "clear"},
+        {"id": "long", **long_context},
+        {"id": "long-profile", **long_context, "profile": chopsticks},
+    ]
+    rows = convert([{"reading": "はし", **item} for item in inputs], weight, replay=True)
+    top = [row["candidates"][0] for row in rows]
+    if top[1:3] != ["橋", "箸"] or top[0] != top[3]:
+        raise ValueError(f"profile edit or removal failed: {top}")
+    if not rows[4]["promptTokens"] < rows[5]["promptTokens"] < 256:
+        raise ValueError("shortening the context lost the profile")
+    print(weight.name, "profile changes, removal and long context passed")
+
+
 def check_flicks():
     changes = [
         ("はす", "駅前の停留所で待つ路線", "ばす", 0, "バス"),
@@ -129,11 +150,17 @@ def check_scores():
 if __name__ == "__main__":
     for model in (STANDARD, CACHE / "Q8_0.gguf", CACHE / "v3.2.gguf"):
         check_context(model)
+    for model in (STANDARD, CACHE / "Q8_0.gguf"):
+        check_profile(model)
     check_flicks()
     long_reading = "あ" * 54
     row, = convert([{"id": "long", "reading": long_reading}], replay=True)
     if len(row["strokesNS"]) != len(long_reading) or row["commitNS"] < row["contextNS"]:
         raise ValueError("incomplete replay for a surface longer than a stored term")
+    long_word, = convert([{"id": "long-reading", "reading": "とうきょう" * 27}])
+    if (long_word["promptTokens"] <= 136 or long_word["generatedTokens"] < 27
+            or not long_word["modelText"].startswith("東京")):
+        raise ValueError("truncated long reading or missing prediction")
     check_scores()
     for args, payload in [
         ([DICTIONARY, CACHE / "missing.gguf"], '{"id":"a","reading":"あめ"}'),

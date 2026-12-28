@@ -34,12 +34,15 @@ struct PersonalData: Codable, Equatable, Sendable {
             }
     }
 
+    static func validProfile(_ profile: PersonalProfile) -> Bool {
+        [profile.profile, profile.topic, profile.style, profile.preference].allSatisfy {
+            $0.isEmpty || validTerm($0)
+        }
+    }
+
     func validate() throws {
         guard version == 1 else { throw Invalid.version }
-        guard (100...350).contains(delayMilliseconds),
-              [profile.profile, profile.topic, profile.style, profile.preference].allSatisfy({
-                  $0.isEmpty || Self.validTerm($0)
-              }) else { throw Invalid.settings }
+        guard (100...350).contains(delayMilliseconds), Self.validProfile(profile) else { throw Invalid.settings }
         guard dictionary.count <= Self.maxReadings, pinned.count <= Self.maxReadings,
               blocked.count <= Self.maxReadings, unigrams.count <= Self.maxUnigrams,
               entries.count == unigrams.count, Set(entries) == Set(unigrams.keys),
@@ -68,9 +71,14 @@ struct PersonalData: Codable, Equatable, Sendable {
 
     struct RecordChange: Sendable {
         fileprivate let conversionCount: Int
-        fileprivate let corrections: [Correction]
+        fileprivate var corrections: [Correction]
         fileprivate var counted: String?
         fileprivate var evicted: (index: Int, word: String, count: Int)?
+
+        mutating func forget(reading: String, surface: String) {
+            corrections.removeAll { $0.reading == reading && $0.surface == surface }
+            if evicted?.word == surface { evicted = nil }
+        }
     }
 
     @discardableResult
@@ -106,26 +114,92 @@ struct PersonalData: Codable, Equatable, Sendable {
     mutating func undoRecord(_ change: RecordChange) {
         conversionCount = change.conversionCount
         corrections = change.corrections
-        guard let surface = change.counted, let count = unigrams[surface] else { return }
-        if count > 1 {
+        guard let surface = change.counted else { return }
+        if let count = unigrams[surface], count > 1 {
             unigrams[surface] = count - 1
             return
         }
-        unigrams[surface] = nil
-        if let evicted = change.evicted {
+        if let evicted = change.evicted, entries.count == Self.maxUnigrams {
+            unigrams[surface] = nil
             oldest = evicted.index
             entries[oldest] = evicted.word
             unigrams[evicted.word] = evicted.count
         } else {
-            entries.removeLast()
+            removeUnigram(surface)
+            if let evicted = change.evicted {
+                entries.insert(evicted.word, at: 0)
+                unigrams[evicted.word] = evicted.count
+            }
         }
     }
 
-    func includingDictionary(_ candidates: [String], for reading: String) -> [String] {
+    mutating func forget(reading: String, surface: String) {
+        corrections.removeAll { $0.reading == reading && $0.surface == surface }
+        removeUnigram(surface)
+    }
+
+    private mutating func removeUnigram(_ surface: String) {
+        guard unigrams.removeValue(forKey: surface) != nil else { return }
+        restoreInsertionOrder()
+        if entries.last == surface { entries.removeLast() }
+        else { entries.removeAll { $0 == surface } }
+    }
+
+    private mutating func restoreInsertionOrder() {
+        guard oldest != 0 else { return }
+        entries = Array(entries[oldest...]) + entries[..<oldest]
+        oldest = 0
+    }
+
+    private func includingDictionary(_ candidates: [String], for reading: String) -> [String] {
         guard let words = dictionary[reading] else { return candidates }
-        var result = Array(candidates.prefix(1))
-        result.append(contentsOf: words.filter { $0 != candidates.first })
-        result.append(contentsOf: candidates.dropFirst().filter { !words.contains($0) })
+        var result: [String] = []
+        result.reserveCapacity(candidates.count + words.count)
+        if let first = candidates.first { result.append(first) }
+        for word in words where word != candidates.first { result.append(word) }
+        for word in candidates.dropFirst() where !words.contains(word) { result.append(word) }
         return result
+    }
+
+    static func containsEmoji(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            // 数字、#、* は単独なら文字、囲みキーの一部なら絵文字。
+            scalar.value == 0x20E3 || scalar.value == 0xFE0F || (!scalar.isASCII && scalar.properties.isEmoji)
+        }
+    }
+
+    func activePin(for reading: String) -> String? {
+        guard let word = pinned[reading], !Self.containsEmoji(word) else { return nil }
+        return word
+    }
+
+    func candidates(from source: [String], for reading: String) -> (choices: [String], automatic: String?) {
+        let excluded = blocked[reading]
+        var choices = includingDictionary(source, for: reading)
+        if let excluded {
+            choices.removeAll { $0.isEmpty || excluded.contains($0) }
+        } else if choices.contains(where: \.isEmpty) {
+            choices.removeAll(where: \.isEmpty)
+        }
+        if let first = activePin(for: reading) {
+            if choices.first != first {
+                choices.removeAll { $0 == first }
+                choices.insert(first, at: 0)
+            }
+            return (choices, first)
+        }
+        if let manual = pinned[reading], !choices.contains(manual) {
+            choices.append(manual)
+        }
+        if let index = choices.firstIndex(where: { !Self.containsEmoji($0) }) {
+            if index != 0 {
+                let preferred = choices.remove(at: index)
+                choices.insert(preferred, at: 0)
+            }
+        } else {
+            guard excluded?.contains(reading) != true else { return (choices, nil) }
+            choices.insert(reading, at: 0)
+        }
+        return (choices, choices.first)
     }
 }
