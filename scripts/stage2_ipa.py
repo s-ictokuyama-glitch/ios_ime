@@ -53,7 +53,7 @@ def _verify_training(model, weights, work, data):
     teacher, train = manifest["teacher"], manifest["training"]
     selected, batch, epochs = teacher["selected"], train["batchSize"], train["epochs"]
     if (not all(type(teacher[k]) is int for k in ("scored", "selected", "agreed", "readings"))
-            or teacher["scored"] != stats["rows"] or not 2 < selected <= teacher["agreed"] <= teacher["scored"]
+            or teacher["scored"] != stats["rows"] or not 2 <= selected <= teacher["agreed"] <= teacher["scored"]
             or not 0 < teacher["readings"] <= min(selected // 2, stats["readings"])
             or not re.fullmatch("[0-9a-f]{64}", teacher["sha256"])):
         raise ValueError("incomplete teacher selection")
