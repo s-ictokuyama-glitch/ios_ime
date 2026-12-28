@@ -112,6 +112,7 @@ final class KeyboardSession {
         self.converter = converter
         self.store = store
         self.timer = converter == nil ? nil : (timer ?? DispatchConversionTimer())
+        store.attach(self)
         self.timer?.onFire = { [weak self] in
             guard let self else { return }
             switch self.conversion {
@@ -120,7 +121,7 @@ final class KeyboardSession {
             default: return
             }
             self.conversion = .idle
-            self.convert()
+            self.convert(delayed: true)
         }
     }
 
@@ -260,9 +261,7 @@ final class KeyboardSession {
     }
 
     func openStorage(shared: (any StorageContainer)?, local: any StorageContainer) async throws {
-        let opening = storageState == .opening
         try await store.open(shared: shared, local: local)
-        if opening { revertToReading() }
     }
 
     func setConversionEnabled(_ enabled: Bool) {
@@ -295,17 +294,16 @@ final class KeyboardSession {
         if words.contains(surface) { return }
         guard !words.isEmpty || personal.dictionary.count < PersonalData.maxReadings,
               words.count < PersonalData.maxWords else { throw PersonalData.Invalid.limit }
-        store.update { $0.dictionary[reading, default: []].append(surface) }
-        revertToReading()
+        store.update(.dictionary(reading)) { $0.dictionary[reading, default: []].append(surface) }
     }
 
     func unregister(reading: String, surface: String) throws {
         try store.checkCanEdit()
-        store.update {
+        guard personal.dictionary[reading]?.contains(surface) == true else { return }
+        store.update(.dictionary(reading)) {
             $0.dictionary[reading]?.removeAll { $0 == surface }
             if $0.dictionary[reading]?.isEmpty == true { $0.dictionary[reading] = nil }
         }
-        revertToReading()
     }
 
     func setProfile(_ value: PersonalProfile) throws {
@@ -313,7 +311,6 @@ final class KeyboardSession {
         guard PersonalData.validProfile(value) else { throw PersonalData.Invalid.settings }
         guard value != personal.profile else { return }
         store.setProfile(value)
-        revertToReading()
     }
 
     func apply(_ action: CandidateAction, to surface: String, for reading: String) throws {
@@ -327,47 +324,60 @@ final class KeyboardSession {
             guard personal.pinned[reading] != nil || personal.pinned.count < PersonalData.maxReadings else {
                 throw PersonalData.Invalid.limit
             }
-            store.update { $0.pinned[reading] = surface }
+            store.update(.rules(reading, resetSelectionIn: self)) { $0.pinned[reading] = surface }
         case .unpin:
             guard personal.pinned[reading] == surface else { throw PersonalData.Invalid.word }
-            store.update { $0.pinned[reading] = nil }
+            store.update(.rules(reading, resetSelectionIn: self)) { $0.pinned[reading] = nil }
         case .block:
             let count = personal.blocked[reading]?.count ?? 0
             guard count < PersonalData.maxWords,
                   count > 0 || personal.blocked.count < PersonalData.maxReadings else {
                 throw PersonalData.Invalid.limit
             }
-            store.update {
+            store.update(.rules(reading)) {
                 if $0.pinned[reading] == surface { $0.pinned[reading] = nil }
                 $0.blocked[reading, default: []].insert(surface)
             }
         case .forget:
             store.forget(reading: reading, surface: surface)
         }
-        refreshCandidates(keepingSelection: action == .block || action == .forget)
     }
 
     func unblock(_ surface: String, for reading: String) throws {
         try store.checkCanEdit()
         guard personal.blocked[reading]?.contains(surface) == true else { throw PersonalData.Invalid.word }
-        store.update {
+        store.update(.rules(reading)) {
             $0.blocked[reading]?.remove(surface)
             if $0.blocked[reading]?.isEmpty == true { $0.blocked[reading] = nil }
         }
-        if self.reading == reading, position(document.context) != nil {
-            refreshCandidates(keepingSelection: true)
+    }
+
+    func settingsChanged(_ change: PersonalStore.Change) -> Bool {
+        guard !reading.isEmpty else {
+            guard let lastCommit, lastCommit.restoreGeneration != store.restoreGeneration else { return false }
+            self.lastCommit = nil
+            return true
         }
+        if case .restored = conversion { return false }
+        switch change {
+        case let .rules(target, resetSelectionIn):
+            guard target == reading, displayedResult != nil else { return false }
+            refreshCandidates(keepingSelection: resetSelectionIn !== self)
+        case .history where selectedCandidate != nil:
+            refreshCandidates(keepingSelection: true)
+        case let .dictionary(target) where target != reading:
+            return false
+        case .profile, .history, .dictionary, .replacement:
+            revertToReading()
+        }
+        return true
     }
 
     private func refreshCandidates(keepingSelection: Bool) {
-        guard let displayedResult else { return }
+        guard let result = pendingResult ?? displayedResult, position(document.context) != nil else { return }
         pressedCandidate = nil
-        if let pendingResult {
-            self.pendingResult = nil
-            show(pendingResult)
-        } else {
-            display(displayedResult, selection: keepingSelection ? selectedCandidate : nil)
-        }
+        pendingResult = nil
+        display(result, selection: keepingSelection ? selectedCandidate : nil)
     }
 
     func flush() async throws {
@@ -386,14 +396,16 @@ final class KeyboardSession {
         do {
             try await store.restore(bytes)
         } catch {
-            if interrupted, previous == generation { revertToReading() }
+            if interrupted, previous == generation {
+                revertToReading()
+                onChange?()
+            }
             throw error
         }
-        lastCommit = nil
-        revertToReading()
     }
 
     func detach() {
+        store.detach(self)
         onChange = nil
         timer?.onFire = nil
         isTrackingCursor = false
@@ -645,12 +657,12 @@ final class KeyboardSession {
         }
     }
 
-    private func convert() {
+    private func convert(delayed: Bool = false) {
         guard conversionEnabled, let converter, !reading.isEmpty else { return }
         let origin = document.context
-        guard context?.documentIdentifier == origin.documentIdentifier else { reset(); return }
-        if pending != nil || displayedResult != nil || origin.selection != nil {
-            guard position(origin) != nil else { return }
+        guard context?.documentIdentifier == origin.documentIdentifier else { reset(); onChange?(); return }
+        if delayed || pending != nil || displayedResult != nil || origin.selection != nil {
+            guard position(origin) != nil else { onChange?(); return }
         }
         if let pending {
             guard pending.timedOut else {
@@ -701,10 +713,8 @@ final class KeyboardSession {
             return
         }
         let observed = document.context
-        guard observed == result.origin || position(observed) != nil else {
-            onChange?()
-            return
-        }
+        defer { onChange?() }
+        guard observed == result.origin || position(observed) != nil else { return }
         display(result, selection: nil)
     }
 
@@ -713,7 +723,6 @@ final class KeyboardSession {
         let selected = selection.flatMap { choices.contains($0) ? $0 : nil }
         guard selected != nil || result.revision == store.inferenceRevision else {
             revertToReading()
-            onChange?()
             return
         }
         if (selected ?? automatic ?? reading) != marked { rememberMark() }
@@ -722,7 +731,6 @@ final class KeyboardSession {
         candidates = choices
         selectedCandidate = selected
         document.mark(marked)
-        onChange?()
     }
 
     func waitForConversion() async {

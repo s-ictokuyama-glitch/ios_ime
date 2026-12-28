@@ -139,6 +139,17 @@ private actor StorageProvider {
 final class PersonalStore {
     enum EditingError: Error { case busy }
 
+    enum Change {
+        case rules(String, resetSelectionIn: KeyboardSession? = nil)
+        case dictionary(String)
+        case profile, history, replacement
+    }
+
+    private struct Session {
+        weak var keyboard: KeyboardSession?
+    }
+
+    private var sessions: [Session] = []
     private(set) var data = PersonalData()
     private(set) var location: StorageLocation?
     private(set) var saveFailed = false
@@ -164,6 +175,25 @@ final class PersonalStore {
 
     init(waitForStorage: Bool = false) {
         if waitForStorage { startupEdits = [] }
+    }
+
+    func attach(_ keyboard: KeyboardSession) {
+        sessions.removeAll { $0.keyboard == nil }
+        sessions.append(Session(keyboard: keyboard))
+    }
+
+    func detach(_ keyboard: KeyboardSession) {
+        sessions.removeAll { $0.keyboard === keyboard }
+    }
+
+    private func refreshSessions(_ change: Change) {
+        var updated: [KeyboardSession] = []
+        for entry in sessions {
+            if let keyboard = entry.keyboard, keyboard.settingsChanged(change) {
+                updated.append(keyboard)
+            }
+        }
+        for keyboard in updated { keyboard.onChange?() }
     }
 
     func checkCanEdit() throws {
@@ -200,13 +230,14 @@ final class PersonalStore {
         }.value
     }
 
-    func update(_ edit: @escaping @Sendable (inout PersonalData) -> Void) {
+    func update(_ change: Change? = nil, _ edit: @escaping @Sendable (inout PersonalData) -> Void) {
         apply { data, _ in edit(&data) }
+        if let change { refreshSessions(change) }
     }
 
     func setProfile(_ value: PersonalProfile) {
         inferenceRevision &+= 1
-        update { $0.profile = value }
+        update(.profile) { $0.profile = value }
     }
 
     func record(reading: String, surface: String, corrected: Bool) -> Int {
@@ -232,6 +263,7 @@ final class PersonalStore {
             data.forget(reading: reading, surface: surface)
             last?.change.forget(reading: reading, surface: surface)
         }
+        refreshSessions(.history)
     }
 
     private func apply(_ edit: @escaping Edit) {
@@ -295,8 +327,8 @@ final class PersonalStore {
                 saveFailed = true
                 throw error
             }
-            replace(value, replaying: restoreEdits[start...])
             restoreGeneration &+= 1
+            replace(value, replaying: restoreEdits[start...])
         }.value
     }
 
@@ -310,5 +342,6 @@ final class PersonalStore {
         startupEdits = location == nil && startupEdits != nil ? [{ [data] target, _ in target = data }] : nil
         dirty = value != data
         scheduleSave()
+        refreshSessions(.replacement)
     }
 }
