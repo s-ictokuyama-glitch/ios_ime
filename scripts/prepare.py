@@ -57,6 +57,8 @@ def build(target, jobs):
             "-DCMAKE_OSX_ARCHITECTURES=arm64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=17.0",
             "-DGGML_NATIVE=OFF", "-DLLAMA_BUILD_COMMON=OFF", "-DLLAMA_BUILD_EXAMPLES=OFF",
         ])
+    elif platform.system() == "Darwin" and platform.machine() == "arm64":
+        flags.extend(["-DGGML_NATIVE=OFF", "-DGGML_CPU_ARM_ARCH=armv8-a"])
     run("cmake", "-S", VENDOR / "llama", "-B", build_dir, *flags)
     run("cmake", "--build", build_dir, "--target", "llama" if ios else "llama-quantize",
         "--parallel", str(jobs))

@@ -6,6 +6,9 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
+
+import prepare
 
 
 def verify(command, message, success=False):
@@ -13,6 +16,28 @@ def verify(command, message, success=False):
     if (run.returncode == 0) != success or message not in run.stdout:
         sys.exit(f"Unexpected result for {command} ({run.returncode}): {run.stdout}")
 
+
+def check_cpu_build(system, machine, target, product, *expected):
+    with (
+        patch("platform.system", return_value=system),
+        patch("platform.machine", return_value=machine),
+        patch("subprocess.run") as invoke,
+    ):
+        prepare.build(target, 1)
+    configure, build = invoke.call_args_list
+    if product not in build.args[0]:
+        sys.exit(f"Missing {product} for {system} {machine}")
+    keys = ("-DGGML_NATIVE=", "-DGGML_CPU_ARM_ARCH=", "-DCMAKE_OSX_SYSROOT=")
+    options = [arg for arg in configure.args[0] if str(arg).startswith(keys)]
+    if sorted(options) != sorted(expected):
+        sys.exit(f"Unexpected {product} options for {system} {machine}: {options}")
+
+
+check_cpu_build("Darwin", "arm64", "host", "llama-quantize", "-DGGML_NATIVE=OFF", "-DGGML_CPU_ARM_ARCH=armv8-a")
+check_cpu_build("Darwin", "arm64", "ios", "llama", "-DGGML_NATIVE=OFF", "-DCMAKE_OSX_SYSROOT=iphoneos")
+check_cpu_build("Darwin", "x86_64", "host", "llama-quantize")
+check_cpu_build("Linux", "aarch64", "host", "llama-quantize")
+check_cpu_build("Linux", "x86_64", "host", "llama-quantize")
 
 with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
