@@ -2,7 +2,7 @@ name: Unsigned PersonalIME
 on: workflow_dispatch
 jobs:
   archive:
-    if: github.event_name == 'workflow_dispatch' && github.event.repository.private
+    if: github.event_name == 'workflow_dispatch' && github.repository == 's-ictokuyama-glitch/ios_ime'
     permissions:
       contents: write
     runs-on: macos-15
