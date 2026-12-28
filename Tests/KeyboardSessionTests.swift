@@ -138,6 +138,7 @@ final class Document: KeyboardDocument {
     }
 }
 
+@Suite(.serialized)
 @MainActor
 struct KeyboardSessionTests {
     let ka = FlickKey.japanese[0][1]
@@ -614,7 +615,7 @@ struct KeyboardSessionTests {
     @Test func stagesUseContextBeforeTheFirstStroke() async throws {
         let document = Document()
         let converter = Converter()
-        let session = KeyboardSession(document: document, converter: converter)
+        let session = KeyboardSession(document: document, converter: converter, timer: ManualTimer())
         var marks = [String]()
         session.onChange = { marks.append(document.marked) }
         session.press(.flick(ka, nil))
@@ -680,7 +681,7 @@ struct KeyboardSessionTests {
     @Test func replacingWithTheSameReadingRejectsTheOldInference() async {
         let document = Document()
         let converter = Converter()
-        let session = KeyboardSession(document: document, converter: converter)
+        let session = KeyboardSession(document: document, converter: converter, timer: ManualTimer())
         await converter.duringNextRefinement {
             session.press(.delete)
             session.press(.flick(na, nil))

@@ -62,15 +62,17 @@ def digest(path):
 
 
 def fetch(name):
-    url, expected = SOURCES[name]
-    CACHE.mkdir(exist_ok=True)
-    path = CACHE / name
+    return fetch_verified(CACHE / name, *SOURCES[name])
+
+
+def fetch_verified(path, url, expected):
+    path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_file() and digest(path) == expected:
         return path
-    with tempfile.TemporaryDirectory(dir=CACHE) as directory:
-        download = Path(directory) / name
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        download = Path(directory) / path.name
         subprocess.run(["curl", "-fsSL", "--retry", "3", url, "-o", download], check=True)
         if digest(download) != expected:
-            raise ValueError(f"SHA-256 mismatch for {name}")
+            raise ValueError(f"SHA-256 mismatch for {path.name}")
         download.replace(path)
     return path

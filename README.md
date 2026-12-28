@@ -35,9 +35,12 @@ swift build -c release --product ime-bench
 python3 scripts/check_sources.py .build/checkouts/*/Sources
 python3 scripts/check_conversion.py
 python3 scripts/evaluate.py --check-stage1
+python3 scripts/check_stage2.py
 ```
 
 変換結果は `.bench/stage1/results.jsonl`、採点結果は `.bench/stage1/scores.json` に保存されます。[Stage 1 の比較と追試手順](docs/stage1.md) に旧世代との比較、速度測定、実機での確認項目をまとめています。
+
+[Stage 2 の弱点分析と追加学習](docs/stage2.md)では、MCK-Bench 400 の誤答を分析し、Exner LM を使って公開コーパスから文脈補正の候補モデルを作ります。Linux CPU と Google Colab の手順を用意しました。CI では誤答分析、重複検査、ノートブックの生成を確認します。
 
 外部通信の静的検査はソース内の禁止 API 参照を検出します。配布物は `python3 scripts/check_ipa.py PersonalIME.ipa --engine` で確認できます。新しいビルドが必要なときだけ `gh workflow run build-ipa.yml --ref main` を実行します。
 

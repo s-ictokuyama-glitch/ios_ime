@@ -39,3 +39,5 @@ jobs:
           python3 scripts/check_conversion.py
       - name: Score every MCK-Bench 400 and AJIMEE-Bench item
         run: python3 scripts/evaluate.py --check-stage1
+      - name: Check the Stage 2 report, corpus and Colab notebook
+        run: python3 scripts/check_stage2.py

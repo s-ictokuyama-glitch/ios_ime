@@ -1,12 +1,13 @@
 """Run the keyboard engine on the two public benchmarks without exposing answers to it."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
 import unicodedata
 
-from assets import CACHE, ROOT, VENDOR, fetch
+from assets import CACHE, ROOT, VENDOR, digest, fetch
 
 BINARY = ROOT / ".build" / "release" / "ime-bench"
 if (ROOT / ".build" / "out").is_dir():
@@ -17,6 +18,7 @@ if (ROOT / ".build" / "out").is_dir():
         BINARY = product
 DICTIONARY = VENDOR / "dic" / "Dictionary"
 ASSOCIATIONS = CACHE / "Associations.bin"
+FLICK_WORDS = ASSOCIATIONS.with_name("FlickWords.bin")
 STANDARD = CACHE / "Q5_K_M.gguf"
 
 
@@ -77,6 +79,21 @@ def jsonl(path, items):
     path.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in items), encoding="utf-8")
 
 
+def evaluation_inputs(weight=STANDARD, associations=True, binary=BINARY):
+    dictionary = {
+        path.relative_to(DICTIONARY).as_posix(): digest(path)
+        for path in DICTIONARY.rglob("*") if path.is_file() and path.name != ".gitkeep"
+    }
+    if not dictionary:
+        raise ValueError("missing evaluation dictionary")
+    return {
+        "binary": digest(binary), "model": digest(weight),
+        "dictionary": hashlib.sha256(json.dumps(dictionary, sort_keys=True).encode()).hexdigest(),
+        "associations": digest(ASSOCIATIONS) if associations else None,
+        "flickWords": digest(FLICK_WORDS) if associations else None,
+    }
+
+
 def evaluate(directory, weight=STANDARD, associations=True, binary=BINARY, greedy=False):
     mck, ajimee = datasets()
     inputs = [{"id": x["id"], "reading": x["reading"], "left": x["context"]} for x in mck]
@@ -84,7 +101,10 @@ def evaluate(directory, weight=STANDARD, associations=True, binary=BINARY, greed
                    "left": x["context_text"]} for x in ajimee)
     if len({x["id"] for x in inputs}) != len(inputs):
         raise ValueError("duplicate benchmark IDs")
+    resources = evaluation_inputs(weight, associations, binary)
     results = convert(inputs, weight, associations, binary, greedy=greedy)
+    if resources != evaluation_inputs(weight, associations, binary):
+        raise ValueError("evaluation inputs changed during conversion")
     directory.mkdir(parents=True, exist_ok=True)
     jsonl(directory / "results.jsonl", results)
     mck_results = results[:len(mck)]
@@ -100,6 +120,7 @@ def evaluate(directory, weight=STANDARD, associations=True, binary=BINARY, greed
                  if not mck_match(x, r["candidates"][0])]
     metrics = {
         "model": weight.name, "associations": associations, "greedy": greedy,
+        "inputs": resources, "resultsSHA256": digest(directory / "results.jsonl"),
         "sets": scores["set"]["value"], "sentences": scores["overall"]["value"],
         "correctSets": 400 - len({x["set_id"] for x in incorrect}),
         "correctSentences": 931 - len(incorrect),
