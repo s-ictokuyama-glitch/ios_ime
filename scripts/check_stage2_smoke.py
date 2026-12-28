@@ -96,6 +96,19 @@ def check_comparison(output, work, ipa, release_digest):
         failure = subprocess.run([*cli, "ipa", "--model", model, "--comparison", comparison,
                                   "--output", copy, *source], capture_output=True, text=True)
         assert failure.returncode == 1 and not copy.exists() and "smoke runs" in failure.stderr
+        pair = work / "single-pair"
+        pair.mkdir()
+        for name in (model.name, "overlap.json"):
+            (pair / name).symlink_to((output / name).resolve())
+        manifest = json.loads((output / "manifest.json").read_text())
+        manifest["smoke"] = False
+        manifest["teacher"]["scored"] = manifest["corpus"]["rows"]
+        (pair / "manifest.json").write_text(json.dumps(manifest))
+        (pair / "baseline").symlink_to(comparison / "candidate", target_is_directory=True)
+        failure = subprocess.run([*cli, "ipa", "--model", pair / model.name, "--comparison", pair,
+                                  "--output", copy, *source], capture_output=True, text=True)
+        assert failure.returncode == 1 and not copy.exists()
+        assert f"evaluation inputs do not match {pair / 'baseline'}," in failure.stderr, failure.stderr
         assert digest(ipa) == original
     print("Comparison verified", report["changes"])
 
