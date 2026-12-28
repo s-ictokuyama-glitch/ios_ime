@@ -4,6 +4,8 @@
 
 ## iPhone で試す
 
+ソースコードは公開しています。未署名 IPA は、書き込み権限のある担当者が対象の変更を確認して `gh workflow run build-ipa.yml --ref main` を実行したときに未公開リリースへ保存します。個人の入力や設定の JSON は GitHub に投稿しないでください。
+
 1. このリポジトリに書き込み権限のあるアカウントで GitHub にログインします。[Unsigned PersonalIME](https://github.com/s-ictokuyama-glitch/ios_ime/actions/workflows/build-ipa.yml) で成功した実行の **Summary** を開きます。
    - iPhone では Safari で未公開リリースのリンクを開き、**Assets** の `PersonalIME.ipa` を「ファイル」に保存します。
    - Windows では認証済みの GitHub CLI で **Summary** の `gh release download` コマンドを実行します。取得した `PersonalIME.ipa` を iPhone に転送します。
@@ -51,3 +53,4 @@ python3 scripts/evaluate.py --check-stage1
   - [0003: zenz-v3.5-xsmall + ZenzBackend v4 の先行統合と MCK-Bench 評価ゲートによる段階的モデル改善](./docs/adr/0003-staged-zenz-v35-with-mck-bench-gate.md)
   - [0004: 無償 Apple ID サイドロードに備えた Keyboard Extension 自己完結ストレージ](./docs/adr/0004-extension-self-contained-storage-fallback.md)
   - [0005: フルアクセス有効化と CI 静的検査による外部通信ゼロ保証の両立](./docs/adr/0005-open-access-with-ci-enforced-zero-network.md)
+  - [0006 公開リポジトリでの手動ビルドと未公開リリース](./docs/adr/0006-public-repository-manual-ipa.md)

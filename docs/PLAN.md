@@ -6,7 +6,7 @@
 
 - **対象端末**: 8GB RAM 世代の iPhone（iPhone 15 Pro / 16 / 17 シリーズ以降、iOS 17 以上）。
 - **実行境界**: 辞書引き・**一次変換**・ニューラル言語モデルによる**文脈補正**をすべて `Keyboard` 拡張の単一プロセス内で完結させる（[ADR 0001](./adr/0001-in-extension-on-device-inference.md)）。外部通信は一切行わない。
-- **開発・配布環境**: 手元に Mac を持たない Windows 環境から非公開 GitHub リポジトリで開発する。日常テストと精度評価は Linux ランナーで実行し、未署名 `.ipa` 生成のみ `macos-15` ランナーで実行して SideStore または AltStore（無償 Apple ID）から実機へ導入する（[ADR 0002](./adr/0002-azookey-fork-with-ci-sideloading.md)）。
+- **開発・配布環境**　Windows から公開 GitHub リポジトリで開発する。日常テストと精度評価は Linux ランナーで実行し、未署名 `.ipa` 生成のみ `macos-15` ランナーで手動実行する。SideStore または AltStore（無償 Apple ID）から実機へ導入する（[ADR 0002](./adr/0002-azookey-fork-with-ci-sideloading.md)、[ADR 0006](./adr/0006-public-repository-manual-ipa.md)）。
 - **操作体験の指針**: キーボード面の配列と指の操作感は iPhone 標準の 12 キー日本語かなキーボードを忠実に再現し、変換エンジン・**遅延ライブ変換**・候補バーの制御には `Mozkey`・`azooKey`・`MCK-Bench` の知見を統合する。
 
 ## 2. システムアーキテクチャとメモリ予算
@@ -142,18 +142,18 @@ stateDiagram-v2
 2. **教師モデルによる対照ラベル生成**: Stage 1 の誤答傾向（同音異義語、複合語区切り、補助動詞のかな書き等）と同じ型を持つ文に対し、`xoughn/exner-lm`（297MB）を用いて文脈付き正解表記を付与する。
 3. **小型モデルへの蒸留と GGUF 変換**: `Miwa-Keita/zenz-v3.5-xsmall` をベースに追加 SFT / 知識蒸留を行い、`azooKey/llama.cpp` フォークで `Q5_K_M`（および `Q8_0`）GGUF へ量子化して Stage 1 と同一の CLI ベンチマークで比較検証する。
 
-## 7. 非公開リポジトリ向け CI/CD と実機導入フロー
+## 7. Linux CI と実機導入
 
-非公開リポジトリにおける GitHub Actions `macos` ランナーの 10 倍分数消費を抑えるため、ワークフローを 2 本に分離する（[ADR 0002](./adr/0002-azookey-fork-with-ci-sideloading.md)）。
+リポジトリの公開後も、日常の検証と実機用のビルドを分ける（[ADR 0006](./adr/0006-public-repository-manual-ipa.md)）。
 
-1. **`.github/workflows/ci-linux.yml`（`push` / `pull_request` 毎、`ubuntu-latest` 1 倍消費）**:
+1. **`.github/workflows/ci-linux.yml`（`push` / `pull_request` ごと、`ubuntu-latest`）**
    - `scripts/check_no_network.sh` による外部通信コードゼロ検査
    - Swift 変換コア単体テスト（状態機械・**先頭固定**・**補正ブロック**・JSON シリアライズ）
-   - `MCK-Bench 400` スモーク評価とスコア回帰チェック
-2. **`.github/workflows/build-ipa.yml`（`workflow_dispatch` 手動実行および `v*` タグ時のみ、`macos-15` 10 倍消費）**:
-   - `DerivedData` と SwiftPM / `ZenzBackend.xcframework` キャッシュの復元
+   - `MCK-Bench 400` と `AJIMEE-Bench` の全件評価とスコア回帰チェック
+2. **`.github/workflows/build-ipa.yml`（本家の `workflow_dispatch` のみ、`macos-15`）**
+   - `DerivedData` と SwiftPM、モデルと CPU 用ライブラリのキャッシュを復元
    - `MainApp` と `Keyboard` の 2 ターゲットのみ（2 App ID 厳守）で `xcodebuild -sdk iphoneos -configuration Release CODE_SIGNING_ALLOWED=NO` を実行
-   - `Payload/MainApp.app` を圧縮して未署名 `PersonalIME.ipa` を生成し、Actions Artifact / GitHub Release に添付
+   - `Payload/MainApp.app` を圧縮し、検査済みの未署名 `PersonalIME.ipa` だけを未公開リリースに添付
    - Windows PC で `PersonalIME.ipa` をダウンロードし、SideStore または AltStore から iPhone 実機へ署名・インストールする
 
 ## 8. 段階的実装ロードマップ（検証可能な 6 フェーズ）
