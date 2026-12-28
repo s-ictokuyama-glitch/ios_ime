@@ -17,6 +17,15 @@ enum ConversionStage: String {
 
 @MainActor
 final class KeyboardSession {
+    enum CandidateAction { case pin, unpin, block, forget }
+
+    private struct CandidateResult {
+        let source: [String]
+        let inference: Inference?
+        let revision: Int
+        let origin: DocumentContext
+    }
+
     enum Key {
         case flick(FlickKey, FlickDirection?)
         case modify(FlickDirection?)
@@ -84,13 +93,16 @@ final class KeyboardSession {
     private var conversionEnabled = true
     private(set) var reading = ""
     private var readingCursor = 0
+    private var automaticCandidate: String?
     private(set) var candidates: [String] = []
     private(set) var selectedCandidate: String?
-    private var marked: String { selectedCandidate ?? candidates.first ?? reading }
+    var currentCandidate: String? { selectedCandidate ?? automaticCandidate }
+    private var marked: String { currentCandidate ?? reading }
     private var replacedMarks: [String] = []
     private(set) var pressedCandidate: String?
-    private var pendingResult: (choices: [String], inference: Inference)?
-    private(set) var inference: Inference?
+    private var displayedResult: CandidateResult?
+    private var pendingResult: CandidateResult?
+    var inference: Inference? { displayedResult?.inference }
     private(set) var conversionFailed = false
     var onChange: (() -> Void)?
 
@@ -100,6 +112,7 @@ final class KeyboardSession {
         self.converter = converter
         self.store = store
         self.timer = converter == nil ? nil : (timer ?? DispatchConversionTimer())
+        store.attach(self)
         self.timer?.onFire = { [weak self] in
             guard let self else { return }
             switch self.conversion {
@@ -108,7 +121,7 @@ final class KeyboardSession {
             default: return
             }
             self.conversion = .idle
-            self.convert()
+            self.convert(delayed: true)
         }
     }
 
@@ -122,7 +135,7 @@ final class KeyboardSession {
 
     var readingCorrection: ReadingCorrection? {
         guard let correction = inference?.correction,
-              (selectedCandidate ?? candidates.first) == correction.surface else { return nil }
+              currentCandidate == correction.surface else { return nil }
         return correction
     }
 
@@ -175,6 +188,7 @@ final class KeyboardSession {
     }
 
     private func rememberMark() {
+        guard document.contextMayIncludeMark else { return }
         if replacedMarks.count == 8 { replacedMarks.removeFirst() }
         replacedMarks.append(marked)
     }
@@ -247,9 +261,7 @@ final class KeyboardSession {
     }
 
     func openStorage(shared: (any StorageContainer)?, local: any StorageContainer) async throws {
-        let opening = storageState == .opening
         try await store.open(shared: shared, local: local)
-        if opening { revertToReading() }
     }
 
     func setConversionEnabled(_ enabled: Bool) {
@@ -276,23 +288,96 @@ final class KeyboardSession {
     }
 
     func register(reading: String, surface: String) throws {
-        try store.checkCanEditDictionary()
+        try store.checkCanEdit()
         guard PersonalData.validTerm(reading), PersonalData.validTerm(surface) else { throw PersonalData.Invalid.word }
         let words = personal.dictionary[reading] ?? []
         if words.contains(surface) { return }
         guard !words.isEmpty || personal.dictionary.count < PersonalData.maxReadings,
               words.count < PersonalData.maxWords else { throw PersonalData.Invalid.limit }
-        store.update { $0.dictionary[reading, default: []].append(surface) }
-        revertToReading()
+        store.update(.dictionary(reading)) { $0.dictionary[reading, default: []].append(surface) }
     }
 
     func unregister(reading: String, surface: String) throws {
-        try store.checkCanEditDictionary()
-        store.update {
+        try store.checkCanEdit()
+        guard personal.dictionary[reading]?.contains(surface) == true else { return }
+        store.update(.dictionary(reading)) {
             $0.dictionary[reading]?.removeAll { $0 == surface }
             if $0.dictionary[reading]?.isEmpty == true { $0.dictionary[reading] = nil }
         }
-        revertToReading()
+    }
+
+    func setProfile(_ value: PersonalProfile) throws {
+        try store.checkCanEdit()
+        guard PersonalData.validProfile(value) else { throw PersonalData.Invalid.settings }
+        guard value != personal.profile else { return }
+        store.setProfile(value)
+    }
+
+    func apply(_ action: CandidateAction, to surface: String, for reading: String) throws {
+        try store.checkCanEdit()
+        guard self.reading == reading, PersonalData.validTerm(reading), PersonalData.validTerm(surface),
+              candidates.contains(surface), personal.blocked[reading]?.contains(surface) != true,
+              position(document.context) != nil else { throw PersonalData.Invalid.word }
+        switch action {
+        case .pin:
+            guard !PersonalData.containsEmoji(surface) else { throw PersonalData.Invalid.word }
+            guard personal.pinned[reading] != nil || personal.pinned.count < PersonalData.maxReadings else {
+                throw PersonalData.Invalid.limit
+            }
+            store.update(.rules(reading, resetSelectionIn: self)) { $0.pinned[reading] = surface }
+        case .unpin:
+            guard personal.pinned[reading] == surface else { throw PersonalData.Invalid.word }
+            store.update(.rules(reading, resetSelectionIn: self)) { $0.pinned[reading] = nil }
+        case .block:
+            let count = personal.blocked[reading]?.count ?? 0
+            guard count < PersonalData.maxWords,
+                  count > 0 || personal.blocked.count < PersonalData.maxReadings else {
+                throw PersonalData.Invalid.limit
+            }
+            store.update(.rules(reading)) {
+                if $0.pinned[reading] == surface { $0.pinned[reading] = nil }
+                $0.blocked[reading, default: []].insert(surface)
+            }
+        case .forget:
+            store.forget(reading: reading, surface: surface)
+        }
+    }
+
+    func unblock(_ surface: String, for reading: String) throws {
+        try store.checkCanEdit()
+        guard personal.blocked[reading]?.contains(surface) == true else { throw PersonalData.Invalid.word }
+        store.update(.rules(reading)) {
+            $0.blocked[reading]?.remove(surface)
+            if $0.blocked[reading]?.isEmpty == true { $0.blocked[reading] = nil }
+        }
+    }
+
+    func settingsChanged(_ change: PersonalStore.Change) -> Bool {
+        guard !reading.isEmpty else {
+            guard let lastCommit, lastCommit.restoreGeneration != store.restoreGeneration else { return false }
+            self.lastCommit = nil
+            return true
+        }
+        if case .restored = conversion { return false }
+        switch change {
+        case let .rules(target, resetSelectionIn):
+            guard target == reading, displayedResult != nil else { return false }
+            refreshCandidates(keepingSelection: resetSelectionIn !== self)
+        case .history where selectedCandidate != nil:
+            refreshCandidates(keepingSelection: true)
+        case let .dictionary(target) where target != reading:
+            return false
+        case .profile, .history, .dictionary, .replacement:
+            revertToReading()
+        }
+        return true
+    }
+
+    private func refreshCandidates(keepingSelection: Bool) {
+        guard let result = pendingResult ?? displayedResult, position(document.context) != nil else { return }
+        pressedCandidate = nil
+        pendingResult = nil
+        display(result, selection: keepingSelection ? selectedCandidate : nil)
     }
 
     func flush() async throws {
@@ -304,21 +389,22 @@ final class KeyboardSession {
     }
 
     func restore(_ bytes: Data) async throws {
-        lastCommit = nil
         let interrupted = conversion.active || pendingResult != nil
         if interrupted || pressedCandidate != nil { cancelConversion() }
         let previous = generation
         do {
             try await store.restore(bytes)
         } catch {
-            if interrupted, previous == generation { revertToReading() }
+            if interrupted, previous == generation {
+                revertToReading()
+                onChange?()
+            }
             throw error
         }
-        lastCommit = nil
-        revertToReading()
     }
 
     func detach() {
+        store.detach(self)
         onChange = nil
         timer?.onFire = nil
         isTrackingCursor = false
@@ -373,7 +459,7 @@ final class KeyboardSession {
         pressedCandidate = nil
         if let pendingResult {
             self.pendingResult = nil
-            show(pendingResult.choices, inference: pendingResult.inference)
+            show(pendingResult)
         } else if conversionFailed {
             onChange?()
         }
@@ -399,9 +485,10 @@ final class KeyboardSession {
                 }
                 context = pending?.target ?? start
             }
-            reading += text
-            readingCursor += text.utf16.count
-            updateReading(immediate: key.hasClosingBracket && direction == .right)
+            editReading(immediate: key.hasClosingBracket && direction == .right) {
+                reading += text
+                readingCursor += text.utf16.count
+            }
         case let .modify(direction):
             modify(direction)
         case let .literal(text):
@@ -412,7 +499,7 @@ final class KeyboardSession {
         case .convert:
             convert()
         case let .select(candidate):
-            guard candidates.contains(candidate), pending == nil || position(document.context) != nil else { return }
+            guard candidates.contains(candidate), position(document.context) != nil else { return }
             cancelConversion()
             if candidate != marked { rememberMark() }
             selectedCandidate = candidate
@@ -425,8 +512,9 @@ final class KeyboardSession {
                 document.deleteBackward()
             } else {
                 if candidates.isEmpty { rememberMark() }
-                readingCursor -= reading.removeLast().utf16.count
-                updateReading()
+                editReading {
+                    readingCursor -= reading.removeLast().utf16.count
+                }
             }
         case .commit:
             commit(undoable: true)
@@ -454,10 +542,11 @@ final class KeyboardSession {
         guard let replacement = KanaModifier.replacement(for: last, direction: direction),
               replacement != last else { return }
         if candidates.isEmpty { rememberMark() }
-        reading.removeLast()
-        reading.append(replacement)
-        readingCursor += replacement.utf16.count - last.utf16.count
-        updateReading()
+        editReading {
+            reading.removeLast()
+            reading.append(replacement)
+            readingCursor += replacement.utf16.count - last.utf16.count
+        }
     }
 
     private func undo(_ commit: Commit) {
@@ -482,8 +571,8 @@ final class KeyboardSession {
         guard let previous = position(observed) else { return false }
         let surface = marked
         let text = punctuation.map { surface + $0 } ?? surface
-        let record = candidates.first.map {
-            store.record(reading: reading, surface: surface, corrected: surface != $0)
+        let record = currentCandidate.map {
+            store.record(reading: reading, surface: $0, corrected: $0 != automaticCandidate)
         }
         let original = reading
         let cursor = readingCursor
@@ -531,16 +620,23 @@ final class KeyboardSession {
     private func clearCandidates(rearming: Bool = false) {
         if rearming, case .waiting = conversion { return }
         cancelConversion()
+        displayedResult = nil
+        automaticCandidate = nil
         candidates = []
         selectedCandidate = nil
-        inference = nil
         conversionFailed = false
     }
 
     func revertToReading() {
-        guard !reading.isEmpty else { return }
+        guard !reading.isEmpty, position(document.context) != nil else { return }
         if case .restored = conversion { return }
         updateReading()
+    }
+
+    private func editReading(immediate: Bool = false, _ edit: () -> Void) {
+        document.prepareToReplaceMark()
+        edit()
+        updateReading(immediate: immediate)
     }
 
     private func updateReading(immediate: Bool = false) {
@@ -560,9 +656,13 @@ final class KeyboardSession {
         }
     }
 
-    private func convert() {
+    private func convert(delayed: Bool = false) {
         guard conversionEnabled, let converter, !reading.isEmpty else { return }
-        if pending != nil, position(document.context) == nil { return }
+        let origin = document.context
+        guard context?.documentIdentifier == origin.documentIdentifier else { reset(); onChange?(); return }
+        if delayed || pending != nil || displayedResult != nil || origin.selection != nil {
+            guard position(origin) != nil else { onChange?(); return }
+        }
         if let pending {
             guard pending.timedOut else {
                 cancelConversion()
@@ -578,6 +678,7 @@ final class KeyboardSession {
         if wasConverted { rememberMark() }
         clearCandidates()
         if wasConverted { document.mark(reading, cursor: readingCursor) }
+        let revision = store.inferenceRevision
         let input = ConversionRequest(reading: reading, left: context.left ?? "",
                                       right: context.right ?? "", corrections: personal.corrections, profile: personal.profile)
         conversion = .running(Task { [weak self, generation] in
@@ -588,13 +689,14 @@ final class KeyboardSession {
                 guard self?.generation == generation, !Task.isCancelled else { return }
                 let limit = OnDeviceConverter.dictionaryCandidateLimit + 1
                 let primary = words.count <= limit ? words : Array(words.prefix(limit))
-                self?.show(primary)
+                self?.show(CandidateResult(source: primary, inference: nil, revision: revision, origin: origin))
                 try Task.checkCancellation()
                 request.primary = primary
                 let result = try await converter.refine(request)
                 guard let self, self.generation == generation, !Task.isCancelled else { return }
                 self.conversion = .idle
-                self.show(result.candidates(from: primary), inference: result)
+                self.show(CandidateResult(source: result.candidates(from: primary), inference: result,
+                                          revision: revision, origin: origin))
             } catch {
                 guard let self, self.generation == generation, !Task.isCancelled else { return }
                 self.conversion = .idle
@@ -604,33 +706,30 @@ final class KeyboardSession {
         })
     }
 
-    private func show(_ candidates: [String], inference: Inference? = nil) {
-        if pressedCandidate != nil, let inference {
-            pendingResult = (candidates, inference)
+    private func show(_ result: CandidateResult) {
+        if pressedCandidate != nil {
+            pendingResult = result
             return
         }
-        var choices = personal.includingDictionary(candidates, for: reading)
-        choices.removeAll(where: \.isEmpty)
-        if let index = choices.firstIndex(where: { !Self.containsEmoji($0) }) {
-            if index != 0 {
-                let preferred = choices.remove(at: index)
-                choices.insert(preferred, at: 0)
-            }
-        } else {
-            choices.insert(reading, at: 0)
-        }
-        if choices[0] != marked { rememberMark() }
-        self.candidates = choices
-        self.inference = inference
-        document.mark(choices[0])
-        onChange?()
+        let observed = document.context
+        defer { onChange?() }
+        guard observed == result.origin || position(observed) != nil else { return }
+        display(result, selection: nil)
     }
 
-    private static func containsEmoji(_ text: String) -> Bool {
-        text.unicodeScalars.contains { scalar in
-            // 数字、#、* は単独なら文字、囲みキーの一部なら絵文字。
-            scalar.value == 0x20E3 || scalar.value == 0xFE0F || (!scalar.isASCII && scalar.properties.isEmoji)
+    private func display(_ result: CandidateResult, selection: String?) {
+        let (choices, automatic) = personal.candidates(from: result.source, for: reading)
+        let selected = selection.flatMap { choices.contains($0) ? $0 : nil }
+        guard selected != nil || result.revision == store.inferenceRevision else {
+            revertToReading()
+            return
         }
+        if (selected ?? automatic ?? reading) != marked { rememberMark() }
+        displayedResult = result
+        automaticCandidate = automatic
+        candidates = choices
+        selectedCandidate = selected
+        document.mark(marked)
     }
 
     func waitForConversion() async {

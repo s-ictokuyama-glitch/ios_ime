@@ -40,22 +40,39 @@ final class ZenzDecoder {
         }
         let input = clean(request.reading).toKatakana()
         guard !input.isEmpty else { throw Failure.invalidInput }
+        func encode(_ profile: PersonalProfile, left: String, right: String) throws -> [NeuralToken] {
+            let mode = ConvertRequestOptions.ZenzaiV3DependentMode(
+                profile: profile.profile, topic: profile.topic, style: profile.style, preference: profile.preference,
+                leftSideContext: left, rightSideContext: right
+            )
+            return try tokens(ZenzPromptBuilder.candidateEvaluationPrompt(
+                input: input, userDictionaryPrompt: "", versionDependentConfig: .v3(mode)
+            ))
+        }
         let p = request.profile
-        let mode = ConvertRequestOptions.ZenzaiV3DependentMode(
-            profile: clean(p.profile), topic: clean(p.topic), style: clean(p.style), preference: clean(p.preference),
-            leftSideContext: clean(String(request.left.suffix(40))),
-            rightSideContext: clean(String(request.right.prefix(40)))
+        let profile = PersonalProfile(
+            profile: clean(p.profile), topic: clean(p.topic), style: clean(p.style), preference: clean(p.preference)
         )
-        let text = ZenzPromptBuilder.candidateEvaluationPrompt(
-            input: input, userDictionaryPrompt: "", versionDependentConfig: .v3(mode)
-        )
+        var limit = 40
+        let left = clean(String(request.left.suffix(limit)))
+        let right = clean(String(request.right.prefix(limit)))
         let neutral = "\u{EE00}" + input + "\u{EE01}"
-        var prompt = try tokens(text)
+        var prompt = try encode(profile, left: left, right: right)
         let budget = Self.capacity - min(120, input.count + 12)
         if prompt.count > budget {
-            let required = try tokens(neutral)
-            guard required.count < Self.capacity else { throw Failure.contextLimit }
-            prompt = Array(prompt.suffix(max(budget, required.count)))
+            let required = try tokens(neutral).count
+            guard required < Self.capacity else { throw Failure.contextLimit }
+            while prompt.count > max(budget, required), limit > 0 {
+                try Task.checkCancellation()
+                limit /= 2
+                let fieldLimit = max(1, limit)
+                let shorter = PersonalProfile(
+                    profile: String(profile.profile.suffix(fieldLimit)), topic: String(profile.topic.suffix(fieldLimit)),
+                    style: String(profile.style.suffix(fieldLimit)), preference: String(profile.preference.suffix(fieldLimit))
+                )
+                prompt = try encode(shorter, left: String(left.suffix(limit)), right: String(right.prefix(limit)))
+            }
+            guard prompt.count < Self.capacity else { throw Failure.contextLimit }
         }
 
         var records = [[NeuralToken]]()

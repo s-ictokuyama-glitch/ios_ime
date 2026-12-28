@@ -83,6 +83,8 @@ struct DocumentContext: Hashable {
 @MainActor
 protocol KeyboardDocument {
     var context: DocumentContext { get }
+    var contextMayIncludeMark: Bool { get }
+    func prepareToReplaceMark()
     func mark(_ text: String, cursor: Int)
     func commit()
     func insert(_ text: String)
@@ -91,6 +93,9 @@ protocol KeyboardDocument {
 }
 
 extension KeyboardDocument {
+    var contextMayIncludeMark: Bool { true }
+    func prepareToReplaceMark() {}
+
     func mark(_ text: String) {
         mark(text, cursor: text.utf16.count)
     }

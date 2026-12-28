@@ -4,7 +4,7 @@ import UIKit
 final class ReadingBar {
     let view = UIStackView()
     private let stage = UILabel()
-    private let original = ReadingScrollView(frame: .zero)
+    private let original = KeyboardTextScrollView(frame: .zero)
     private let edit = UILabel()
 
     init() {
@@ -15,6 +15,7 @@ final class ReadingBar {
         stage.layer.cornerRadius = 6
         stage.clipsToBounds = true
         stage.accessibilityLabel = "変換段階"
+        original.accessibilityLabel = "読み確認バー"
         stage.widthAnchor.constraint(equalToConstant: 60).isActive = true
         edit.font = .boldSystemFont(ofSize: 16)
         edit.textColor = .systemBlue
@@ -40,17 +41,16 @@ final class ReadingBar {
     }
 }
 
-private final class ReadingScrollView: UIScrollView {
+final class KeyboardTextScrollView: UIScrollView {
     private let font = UIFont.systemFont(ofSize: 17)
     private let label = UILabel()
     private var focus: CGFloat?
     private var needsPosition = true
-    private var lastWidth: CGFloat = 0
+    private var lastSize: CGSize = .zero
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isAccessibilityElement = true
-        accessibilityLabel = "読み確認バー"
         showsHorizontalScrollIndicator = false
         label.font = font
         addSubview(label)
@@ -86,8 +86,8 @@ private final class ReadingScrollView: UIScrollView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        guard bounds.width > 0, needsPosition || lastWidth != bounds.width else { return }
-        lastWidth = bounds.width
+        guard bounds.width > 0, needsPosition || lastSize != bounds.size else { return }
+        lastSize = bounds.size
         needsPosition = false
         let width = max(0, ceil(label.intrinsicContentSize.width))
         contentSize = CGSize(width: width, height: bounds.height)

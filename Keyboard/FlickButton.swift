@@ -45,7 +45,7 @@ final class FlickButton: UIControl {
         hint.frame = CGRect(x: rect.minX, y: rect.height - height - 1, width: rect.width, height: height)
     }
 
-    func configure(_ cap: Keycap, shifted: Bool, canUndo: Bool, composing: Bool) {
+    func configure(_ cap: Keycap, shifted: Bool, canUndo: Bool, composing: Bool, saveOnReturn: Bool) {
         self.cap = cap
         self.shifted = shifted
         title = cap.title(shifted: shifted, canUndo: canUndo, composing: composing)
@@ -82,7 +82,11 @@ final class FlickButton: UIControl {
         case .space:
             accessibilityHint = "長押ししてカーソルを移動"
         case .enter:
-            if composing { fill = .systemBlue; ink = .white }
+            if saveOnReturn {
+                title = "保存"
+                accessibilityLabel = title
+            }
+            if composing || saveOnReturn { fill = .systemBlue; ink = .white }
         case let .change(_, right):
             if let right {
                 acceptsFlick = true
@@ -118,7 +122,15 @@ final class FlickButton: UIControl {
         onPress?(cap, direction)
     }
 
+    private var activeTouch = false
+
+    func discardTouch() {
+        activeTouch = false
+        reset()
+    }
+
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        activeTouch = true
         origin = touch.location(in: self)
         tile.backgroundColor = .systemBlue
         label.textColor = .white
@@ -128,6 +140,7 @@ final class FlickButton: UIControl {
     }
 
     override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+        guard activeTouch else { return false }
         if let direction = direction(touch) {
             label.text = cap.preview(direction, shifted: shifted) ?? "×"
         } else {
@@ -137,14 +150,15 @@ final class FlickButton: UIControl {
     }
 
     override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
-        reset()
+        guard activeTouch else { return }
+        discardTouch()
         guard let touch else { return }
         if !acceptsFlick && !bounds.insetBy(dx: -8, dy: -8).contains(touch.location(in: self)) { return }
         onPress?(cap, direction(touch))
     }
 
     override func cancelTracking(with event: UIEvent?) {
-        reset()
+        discardTouch()
     }
 
     private func reset() {

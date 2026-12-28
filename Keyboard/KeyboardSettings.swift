@@ -46,7 +46,7 @@ final class KeyboardSettings: UIView {
     private let alphabet = UISegmentedControl(items: ["QWERTY", "12キー ABC"])
     private let delayLabel = UILabel()
     private let delay = UISlider()
-    private let pages = UISegmentedControl(items: ["変換", "辞書", "保存と復元"])
+    private let pages = UISegmentedControl(items: ["変換", "辞書", "個人", "保存と復元"])
     private let body = UIStackView()
     private let status = UILabel()
     private let scroll = UIScrollView()
@@ -61,6 +61,7 @@ final class KeyboardSettings: UIView {
     var onSelect: ((KeyboardModel) -> Void)?
     var onSettingChanged: (() -> Void)?
     var onRestore: ((KeyboardSession) -> Void)?
+    var onEditProfile: ((ProfileField) -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -72,6 +73,7 @@ final class KeyboardSettings: UIView {
             if let self, !busy { hide() }
         }, for: .touchUpInside)
         pages.selectedSegmentIndex = 0
+        pages.apportionsSegmentWidthsByContent = true
         pages.addAction(UIAction { [weak self] _ in self?.render() }, for: .valueChanged)
         let header = UIStackView(arrangedSubviews: [pages, close])
         header.spacing = 12
@@ -176,8 +178,11 @@ final class KeyboardSettings: UIView {
         switch pages.selectedSegmentIndex {
         case 1:
             dictionary(session)
+            blockedCandidates(session)
         case 2:
-            let info = "設定、ユーザー辞書、訂正履歴、個人統計を含みます。復元すると現在のデータを置き換えます。"
+            profile(session)
+        case 3:
+            let info = "設定、個人プロファイル、ユーザー辞書、先頭固定、補正ブロック、訂正履歴、個人統計を含みます。復元すると現在のデータを置き換えます。"
             note(info)
             action("JSON をコピー", enabled: fullAccess && storage != .opening) { $0.transfer(.copy) }
             pasteAction("JSON から復元", enabled: fullAccess && session.location != nil) { settings, text in
@@ -290,7 +295,37 @@ final class KeyboardSettings: UIView {
         }
     }
 
-    private func save(_ success: String) {
+    private func blockedCandidates(_ session: KeyboardSession) {
+        let reading = session.reading
+        guard let blocked = session.personal.blocked[reading] else { return }
+        note("「" + reading + "」の補正ブロック")
+        for word in blocked.sorted() {
+            action(word + "　解除", enabled: available) { settings in
+                guard let session = settings.session else { return }
+                do {
+                    try session.unblock(word, for: reading)
+                    settings.render()
+                    settings.onSettingChanged?()
+                    settings.save("補正ブロックを解除しました")
+                } catch {
+                    settings.notify("読みと保存先を確認してください", error: true)
+                }
+            }
+        }
+    }
+
+    private func profile(_ session: KeyboardSession) {
+        note("個人プロファイル　項目を選び、キーボード内で編集して保存します。空にして保存すると消去できます。")
+        for field in ProfileField.allCases {
+            let value = session.personal.profile[keyPath: field.path]
+            action(field.rawValue + "　" + (value.isEmpty ? "未設定" : value), enabled: available) {
+                $0.onEditProfile?(field)
+            }
+        }
+        note("各項目は128バイトまで。文脈補正には末尾から最大25文字を使います。")
+    }
+
+    func save(_ success: String) {
         guard let session else { return }
         notify("保存中")
         Task {

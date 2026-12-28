@@ -3,38 +3,6 @@ import Foundation
 import KanaKanjiConverterModule
 
 @MainActor
-private final class ReplayDocument: KeyboardDocument {
-    private var initial: DocumentContext
-    var context: DocumentContext {
-        guard !committed.isEmpty else { return initial }
-        return DocumentContext(left: (initial.left ?? "") + committed, selection: nil, right: initial.right,
-                               documentIdentifier: initial.documentIdentifier)
-    }
-    var marked = ""
-    var committed = ""
-
-    init(_ input: ConversionRequest) {
-        initial = DocumentContext(left: input.left, selection: nil, right: input.right, documentIdentifier: UUID())
-    }
-
-    func moveCursor(byUTF16Offset offset: Int) {
-        let text = ((context.left ?? "") + (context.right ?? "")) as NSString
-        let cursor = min(text.length, max(0, (context.left?.utf16.count ?? 0) + offset))
-        initial = DocumentContext(left: text.substring(to: cursor), selection: nil, right: text.substring(from: cursor),
-                                  documentIdentifier: initial.documentIdentifier)
-        committed = ""
-    }
-
-    func mark(_ text: String, cursor: Int) { marked = text }
-    func commit() {
-        committed.append(marked)
-        marked = ""
-    }
-    func insert(_ text: String) { committed.append(text) }
-    func deleteBackward() { if !committed.isEmpty { committed.removeLast() } }
-}
-
-@MainActor
 package struct SessionReplay {
     enum Failure: Error { case unsupportedInput, missingMark, incompleteConversion, missingCommit, missingStatistics }
 
@@ -82,11 +50,11 @@ package struct SessionReplay {
     }()
 
     package init(_ input: ConversionRequest, using converter: OnDeviceConverter, live: Bool) async throws {
-        let document = ReplayDocument(input)
+        let document = KeyboardBuffer(left: input.left, right: input.right)
         let session = KeyboardSession(document: document, converter: converter, store: Self.store)
+        try session.setProfile(input.profile)
         let keys = input.reading.compactMap { Self.keys[$0] }
-        guard !keys.isEmpty, keys.count == input.reading.count, input.corrections.isEmpty,
-              input.profile == PersonalProfile() else { throw Failure.unsupportedInput }
+        guard !keys.isEmpty, keys.count == input.reading.count, input.corrections.isEmpty else { throw Failure.unsupportedInput }
         let clock = ContinuousClock()
         var strokeTimes = [Duration]()
         strokeTimes.reserveCapacity(keys.count)
@@ -135,7 +103,7 @@ package struct SessionReplay {
         highlightedReading = session.readingHighlight?.text
         session.press(.commit)
         commit = last.duration(to: clock.now)
-        guard document.marked.isEmpty, document.committed == top else { throw Failure.missingCommit }
+        guard document.marked.isEmpty, document.context.left == input.left + top, document.context.right == input.right else { throw Failure.missingCommit }
         self.first = last.duration(to: first)
         self.display = last.duration(to: display)
         self.primary = primary

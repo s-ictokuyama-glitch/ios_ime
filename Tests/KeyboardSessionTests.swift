@@ -3,7 +3,7 @@ import KanaKanjiConverterModule
 import Testing
 @testable import AzooKeyCore
 
-private final class MemoryStorage: StorageContainer, @unchecked Sendable {
+final class MemoryStorage: StorageContainer, @unchecked Sendable {
     enum Failure: Error { case unavailable }
     private let lock = NSLock()
     private var bytes: Data?
@@ -53,7 +53,7 @@ private final class MemoryStorage: StorageContainer, @unchecked Sendable {
     }
 }
 
-private actor Converter: KeyboardConverter {
+actor Converter: KeyboardConverter {
     enum Failure: Error { case unavailable }
 
     private(set) var requests: [ConversionRequest] = []
@@ -86,7 +86,7 @@ private actor Converter: KeyboardConverter {
 }
 
 @MainActor
-private final class Document: KeyboardDocument {
+final class Document: KeyboardDocument {
     var left = "左"
     var marked = ""
     var right = "右"
@@ -140,8 +140,8 @@ private final class Document: KeyboardDocument {
 
 @MainActor
 struct KeyboardSessionTests {
-    private let ka = FlickKey.japanese[0][1]
-    private let na = FlickKey.japanese[1][1]
+    let ka = FlickKey.japanese[0][1]
+    let na = FlickKey.japanese[1][1]
     private let wa = FlickKey.japanese[3][0]
 
     @Test func repeatedTapsStayMarkedUntilCommit() {
@@ -223,7 +223,7 @@ struct KeyboardSessionTests {
         #expect(document.text == "左か な\n右")
     }
 
-    private func convertKana(_ session: KeyboardSession) async {
+    func convertKana(_ session: KeyboardSession) async {
         session.press(.flick(ka, nil))
         session.press(.flick(na, nil))
         session.press(.convert)
@@ -354,6 +354,71 @@ struct KeyboardSessionTests {
         let next = KeyboardSession(document: Document())
         try await next.restore(session.backup())
         #expect(next.personal == session.personal)
+    }
+
+    @Test(arguments: [false, true])
+    func failedRestorePreservesUndo(writeFails: Bool) async throws {
+        let disk = MemoryStorage()
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: Converter())
+        try await session.openStorage(shared: nil, local: disk)
+        let empty = try await session.backup()
+        await convertKana(session)
+        session.press(.select("香奈"))
+        session.press(.commit)
+        try await session.flush()
+        #expect(session.canUndo)
+        disk.allowWrites(!writeFails)
+        let bytes = writeFails ? empty : Data("{".utf8)
+        await #expect(throws: (any Error).self) { try await session.restore(bytes) }
+        let canUndo = session.canUndo
+        try #require(canUndo)
+        session.press(.modify(nil))
+        #expect(document.marked == "かな")
+        #expect(document.left == "左")
+        #expect(session.personal.corrections.isEmpty)
+        #expect(session.personal.conversionCount == 0)
+    }
+
+    @Test(arguments: [true, false])
+    func undoDuringRestoreLeavesImportedHistoryIntact(writesAllowed: Bool) async throws {
+        let source = KeyboardSession(document: Document(), converter: Converter())
+        await convertKana(source)
+        source.press(.select("加奈"))
+        source.press(.commit)
+        let backup = try await source.backup()
+
+        let disk = MemoryStorage()
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: Converter())
+        try await session.openStorage(shared: nil, local: disk)
+        await convertKana(session)
+        session.press(.select("香奈"))
+        session.press(.commit)
+        try await session.flush()
+        disk.allowWrites(writesAllowed)
+        disk.onNextWrite {
+            let done = DispatchSemaphore(value: 0)
+            Task { @MainActor in
+                session.press(.modify(nil))
+                done.signal()
+            }
+            #expect(done.wait(timeout: .now() + 3) == .success)
+        }
+        if writesAllowed {
+            try await session.restore(backup)
+        } else {
+            await #expect(throws: (any Error).self) { try await session.restore(backup) }
+            disk.allowWrites(true)
+        }
+        #expect(document.marked == "かな")
+        #expect(document.left == "左")
+        try await session.flush()
+        let next = KeyboardSession(document: Document())
+        try await next.openStorage(shared: nil, local: disk)
+        #expect(next.personal == session.personal)
+        #expect(next.personal.corrections.map(\.surface) == (writesAllowed ? ["加奈"] : []))
+        #expect(next.personal.conversionCount == (writesAllowed ? 1 : 0))
     }
 
     @Test func failedWriteIsRetriedAndCannotReplaceGoodData() async throws {
@@ -656,7 +721,7 @@ struct KeyboardSessionTests {
 }
 
 @MainActor
-private final class ManualTimer: ConversionTimer {
+final class ManualTimer: ConversionTimer {
     var onFire: (@MainActor () -> Void)?
     private var now = 0
     private var deadline: Int?
@@ -1752,7 +1817,7 @@ extension KeyboardSessionTests {
     }
 }
 
-private actor EmojiConverter: KeyboardConverter {
+actor EmojiConverter: KeyboardConverter {
     func primary(_ reading: String) -> [String] { ["🍣", "かな"] }
 
     func refine(_ request: ConversionRequest) async throws -> Inference {
