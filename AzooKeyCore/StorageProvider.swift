@@ -141,12 +141,16 @@ final class PersonalStore {
     private(set) var data = PersonalData()
     private(set) var location: StorageLocation?
     private(set) var saveFailed = false
+    private(set) var restoreGeneration = 0
     var state: StorageState {
         if loadError != nil { return .unavailable }
         return location == nil ? .opening : .available
     }
 
-    private typealias Edit = @Sendable (inout PersonalData) -> Void
+    private typealias Record = (id: Int, change: PersonalData.RecordChange)
+    private typealias Edit = @Sendable (inout PersonalData, inout Record?) -> Void
+    private var lastRecord: Record?
+    private var recordID = 0
     private let provider = StorageProvider()
     private var startupEdits: [Edit]?
     private var restoreEdits: [Edit] = []
@@ -194,9 +198,30 @@ final class PersonalStore {
     }
 
     func update(_ edit: @escaping @Sendable (inout PersonalData) -> Void) {
+        apply { data, _ in edit(&data) }
+    }
+
+    func record(reading: String, surface: String, corrected: Bool) -> Int {
+        recordID &+= 1
+        apply { [recordID] data, last in
+            last = (recordID, data.record(reading: reading, surface: surface, corrected: corrected))
+        }
+        return recordID
+    }
+
+    func undoRecord(_ id: Int) {
+        guard lastRecord?.id == id else { return }
+        apply { data, last in
+            guard let record = last, record.id == id else { return }
+            data.undoRecord(record.change)
+            last = nil
+        }
+    }
+
+    private func apply(_ edit: @escaping Edit) {
         startupEdits?.append(edit)
         if restores > 0 { restoreEdits.append(edit) }
-        edit(&data)
+        edit(&data, &lastRecord)
         dirty = true
         scheduleSave()
     }
@@ -255,15 +280,17 @@ final class PersonalStore {
                 throw error
             }
             replace(value, replaying: restoreEdits[start...])
+            restoreGeneration &+= 1
         }.value
     }
 
     private func replace(_ value: PersonalData, replaying edits: some Sequence<Edit>) {
         data = value
-        for edit in edits { edit(&data) }
+        lastRecord = nil
+        for edit in edits { edit(&data, &lastRecord) }
         loadError = nil
         saveFailed = false
-        startupEdits = location == nil && startupEdits != nil ? [{ [data] in $0 = data }] : nil
+        startupEdits = location == nil && startupEdits != nil ? [{ [data] target, _ in target = data }] : nil
         dirty = value != data
         scheduleSave()
     }

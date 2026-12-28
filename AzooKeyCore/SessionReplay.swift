@@ -4,12 +4,25 @@ import KanaKanjiConverterModule
 
 @MainActor
 private final class ReplayDocument: KeyboardDocument {
-    let context: DocumentContext
+    private var initial: DocumentContext
+    var context: DocumentContext {
+        guard !committed.isEmpty else { return initial }
+        return DocumentContext(left: (initial.left ?? "") + committed, selection: nil, right: initial.right,
+                               documentIdentifier: initial.documentIdentifier)
+    }
     var marked = ""
     var committed = ""
 
     init(_ input: ConversionRequest) {
-        context = DocumentContext(left: input.left, selection: nil, right: input.right)
+        initial = DocumentContext(left: input.left, selection: nil, right: input.right, documentIdentifier: UUID())
+    }
+
+    func moveCursor(byUTF16Offset offset: Int) {
+        let text = ((context.left ?? "") + (context.right ?? "")) as NSString
+        let cursor = min(text.length, max(0, (context.left?.utf16.count ?? 0) + offset))
+        initial = DocumentContext(left: text.substring(to: cursor), selection: nil, right: text.substring(from: cursor),
+                                  documentIdentifier: initial.documentIdentifier)
+        committed = ""
     }
 
     func mark(_ text: String, cursor: Int) { marked = text }

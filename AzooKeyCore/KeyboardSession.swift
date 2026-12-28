@@ -15,50 +15,69 @@ enum ConversionStage: String {
     case refined = "文脈"
 }
 
-struct DocumentContext: Equatable {
-    let left: String?
-    let selection: String?
-    let right: String?
-}
-
-@MainActor
-protocol KeyboardDocument {
-    var context: DocumentContext { get }
-    func mark(_ text: String, cursor: Int)
-    func commit()
-    func insert(_ text: String)
-    func deleteBackward()
-}
-
-extension KeyboardDocument {
-    func mark(_ text: String) {
-        mark(text, cursor: text.utf16.count)
-    }
-}
-
 @MainActor
 final class KeyboardSession {
     enum Key {
         case flick(FlickKey, FlickDirection?)
+        case modify(FlickDirection?)
+        case literal(String), layout(KeyboardLayout)
         case convert, select(String)
         case delete, space, commit, newline
     }
 
+    private final class Commit {
+        let reading: String
+        let cursor: Int
+        let text: String
+        let context: DocumentContext
+        let recordID: Int?
+        let restoreGeneration: Int
+        var confirmed: DocumentContext?
+
+        init(reading: String, cursor: Int, text: String, context: DocumentContext,
+             recordID: Int?, restoreGeneration: Int) {
+            self.reading = reading
+            self.cursor = cursor
+            self.text = text
+            self.context = context
+            self.recordID = recordID
+            self.restoreGeneration = restoreGeneration
+        }
+
+        func matches(_ current: DocumentContext) -> Bool {
+            if let confirmed { return current == confirmed }
+            guard current.documentIdentifier == context.documentIdentifier,
+                  current.selection?.isEmpty != false,
+                  (current.right ?? "") == (context.right ?? ""), let left = current.left,
+                  left != context.left, left.hasSuffix(text) else { return false }
+            let prefix = left.dropLast(text.count)
+            let previous = context.left ?? ""
+            return previous.hasSuffix(prefix) && (!prefix.isEmpty || left.count >= previous.count)
+        }
+    }
+
     private enum ConversionWork {
-        case idle, waiting
+        case idle, restored, waiting, waitingForCursor
         case running(Task<Void, Never>)
 
         var active: Bool {
-            if case .idle = self { return false }
-            return true
+            switch self {
+            case .idle, .restored: return false
+            case .waiting, .waitingForCursor, .running: return true
+            }
         }
     }
 
     private let document: any KeyboardDocument
     private let converter: (any KeyboardConverter)?
     private let timer: (any ConversionTimer)?
-    private var beforeChange: DocumentContext?
+    private var inputRevision = 0
+    private var change: (revision: Int, context: DocumentContext)?
     private var context: DocumentContext?
+    private var pending: PendingDocumentChange?
+    private var lastCommit: Commit?
+    private(set) var layout: KeyboardLayout = .kana
+    private(set) var isTrackingCursor = false
     private let store: PersonalStore
     private var conversion = ConversionWork.idle
     private var generation = 0
@@ -67,6 +86,8 @@ final class KeyboardSession {
     private var readingCursor = 0
     private(set) var candidates: [String] = []
     private(set) var selectedCandidate: String?
+    private var marked: String { selectedCandidate ?? candidates.first ?? reading }
+    private var replacedMarks: [String] = []
     private(set) var pressedCandidate: String?
     private var pendingResult: (choices: [String], inference: Inference)?
     private(set) var inference: Inference?
@@ -80,7 +101,12 @@ final class KeyboardSession {
         self.store = store
         self.timer = converter == nil ? nil : (timer ?? DispatchConversionTimer())
         self.timer?.onFire = { [weak self] in
-            guard let self, case .waiting = self.conversion else { return }
+            guard let self else { return }
+            switch self.conversion {
+            case .waiting: break
+            case .waitingForCursor: self.pending?.timedOut = true
+            default: return
+            }
             self.conversion = .idle
             self.convert()
         }
@@ -119,6 +145,107 @@ final class KeyboardSession {
     var storageState: StorageState { store.state }
     var saveFailed: Bool { store.saveFailed }
 
+    private var undoableCommit: Commit? {
+        guard let lastCommit, lastCommit.restoreGeneration == store.restoreGeneration else { return nil }
+        let current = document.context
+        guard pending?.inTransit(current) != true else { return nil }
+        guard lastCommit.matches(current) else {
+            self.lastCommit = nil
+            return nil
+        }
+        pending = nil
+        lastCommit.confirmed = current
+        return lastCommit
+    }
+
+    var canUndo: Bool { undoableCommit != nil }
+
+    func setAlphabetLayout(_ style: AlphabetLayout) {
+        guard (personal.alphabetLayout ?? .qwerty) != style else { return }
+        lastCommit = nil
+        store.update { $0.alphabetLayout = style }
+    }
+
+    func beginTrackpad() {
+        guard !isTrackingCursor else { return }
+        change = nil
+        lastCommit = nil
+        guard commit() else { return }
+        isTrackingCursor = true
+    }
+
+    private func rememberMark() {
+        if replacedMarks.count == 8 { replacedMarks.removeFirst() }
+        replacedMarks.append(marked)
+    }
+
+    private func acknowledgeMarkChange(from previous: DocumentContext, to current: DocumentContext) -> Bool {
+        guard let context else { return false }
+        let old = replacedMarks.firstIndex(where: { context.shows($0, in: previous) })
+        if context.shows(marked, in: current),
+           old != nil || context.shows(marked, in: previous, reading: reading) {
+            replacedMarks.removeAll(keepingCapacity: true)
+            return true
+        }
+        guard let old else {
+            return context.advancesReading(reading, from: previous, to: current)
+        }
+        let later = replacedMarks[(old + 1)...]
+        guard let next = later.firstIndex(where: { context.shows($0, in: current) }) else { return false }
+        replacedMarks.removeFirst(next)
+        return true
+    }
+
+    private func position(_ observed: DocumentContext) -> DocumentContext? {
+        if let pending {
+            let visible = replacedMarks.last(where: { pending.target.shows($0, in: observed) }) ?? marked
+            if let current = pending.resolve(observed, marking: visible, reading: reading) {
+                self.pending = nil
+                if !reading.isEmpty { context = current }
+                return current
+            }
+            if pending.inTransit(observed, marking: visible, reading: reading) { return pending.target }
+        } else if let context {
+            if context.matches(observed, marking: marked, reading: reading) ||
+                replacedMarks.contains(where: { context.shows($0, in: observed) }) { return context }
+        } else {
+            return observed
+        }
+        reset()
+        return nil
+    }
+
+    private func expectChange(from start: DocumentContext, to target: DocumentContext) {
+        if let pending {
+            pending.advance(to: target)
+        } else {
+            pending = PendingDocumentChange(origin: start, target: target)
+        }
+    }
+
+    private func moveCursor(from start: DocumentContext, by offset: Int) {
+        let move = start.moving(by: offset)
+        expectChange(from: start, to: move.context)
+        document.moveCursor(byUTF16Offset: move.utf16Offset)
+    }
+
+    func moveCursor(by offset: Int) {
+        guard isTrackingCursor, offset != 0, let start = position(document.context) else { return }
+        moveCursor(from: start, by: offset)
+    }
+
+    func moveCursorByLine(down: Bool) {
+        guard isTrackingCursor, let start = position(document.context) else { return }
+        moveCursor(from: start, by: start.lineOffset(down: down))
+    }
+
+    func endTrackpad() {
+        guard isTrackingCursor else { return }
+        change = nil
+        isTrackingCursor = false
+        if pending != nil { _ = position(document.context) }
+    }
+
     func openStorage(shared: (any StorageContainer)?, local: any StorageContainer) async throws {
         let opening = storageState == .opening
         try await store.open(shared: shared, local: local)
@@ -136,7 +263,7 @@ final class KeyboardSession {
         guard delay != personal.delayMilliseconds else { return }
         store.update { $0.delayMilliseconds = delay }
         switch conversion {
-        case .idle: break
+        case .idle, .restored, .waitingForCursor: break
         case .waiting: timer?.arm(milliseconds: delay)
         case .running: revertToReading()
         }
@@ -177,8 +304,9 @@ final class KeyboardSession {
     }
 
     func restore(_ bytes: Data) async throws {
+        lastCommit = nil
         let interrupted = conversion.active || pendingResult != nil
-        cancelConversion()
+        if interrupted || pressedCandidate != nil { cancelConversion() }
         let previous = generation
         do {
             try await store.restore(bytes)
@@ -186,12 +314,14 @@ final class KeyboardSession {
             if interrupted, previous == generation { revertToReading() }
             throw error
         }
+        lastCommit = nil
         revertToReading()
     }
 
     func detach() {
         onChange = nil
         timer?.onFire = nil
+        isTrackingCursor = false
         reset()
     }
 
@@ -200,14 +330,37 @@ final class KeyboardSession {
     }
 
     func documentWillChange() {
-        beforeChange = document.context
+        change = (inputRevision, document.context)
     }
 
     func documentDidChange() {
-        if let beforeChange, beforeChange != document.context {
+        let beforeChange = change?.revision == inputRevision ? change?.context : nil
+        change = nil
+        let current = document.context
+        if let pending {
+            guard position(current) != nil, self.pending == nil else { return }
+            if let lastCommit {
+                guard lastCommit.matches(current) else { self.lastCommit = nil; return }
+                lastCommit.confirmed = current
+            }
+            switch conversion {
+            case .waitingForCursor, .running: convert()
+            case .idle where pending.timedOut && selectedCandidate == nil && pressedCandidate == nil:
+                convert()
+            default: break
+            }
+            return
+        }
+        if let lastCommit, !lastCommit.matches(current) {
+            self.lastCommit = nil
+        }
+        if let context, context.documentIdentifier != current.documentIdentifier || current.selection?.isEmpty == false {
+            reset()
+        } else if let beforeChange, beforeChange != current {
+            if case .restored = conversion, context?.matches(current, marking: reading) == true { return }
+            if acknowledgeMarkChange(from: beforeChange, to: current) { return }
             reset()
         }
-        beforeChange = nil
     }
 
     func beginCandidatePress(_ text: String) {
@@ -227,59 +380,136 @@ final class KeyboardSession {
     }
 
     func press(_ key: Key) {
-        beforeChange = nil
+        guard !isTrackingCursor else { return }
+        inputRevision &+= 1
         switch key {
         case let .flick(key, direction):
             guard let text = key.text(for: direction) else { return }
             if key.isPunctuation {
-                commit(punctuation: text)
+                if reading.isEmpty { insert(text) }
+                else { commit(punctuation: text, undoable: true) }
                 return
             }
-            if reading.isEmpty { context = document.context }
+            if reading.isEmpty {
+                lastCommit = nil
+                let current = document.context
+                let start = position(current) ?? current
+                if start.selection != nil {
+                    expectChange(from: start, to: start.inserting(""))
+                }
+                context = pending?.target ?? start
+            }
             reading += text
             readingCursor += text.utf16.count
             updateReading(immediate: key.hasClosingBracket && direction == .right)
+        case let .modify(direction):
+            modify(direction)
+        case let .literal(text):
+            insert(text)
+        case let .layout(layout):
+            commit()
+            self.layout = layout
         case .convert:
             convert()
         case let .select(candidate):
-            guard candidates.contains(candidate) else { return }
+            guard candidates.contains(candidate), pending == nil || position(document.context) != nil else { return }
             cancelConversion()
+            if candidate != marked { rememberMark() }
             selectedCandidate = candidate
             document.mark(candidate)
         case .delete:
+            if pending != nil, position(document.context) == nil { return }
             if reading.isEmpty {
+                lastCommit = nil
+                if let pending { pending.advance(to: pending.target.deletingBackward) }
                 document.deleteBackward()
             } else {
+                if candidates.isEmpty { rememberMark() }
                 readingCursor -= reading.removeLast().utf16.count
                 updateReading()
             }
         case .commit:
-            commit()
+            commit(undoable: true)
         case .space:
-            commit()
-            document.insert(" ")
+            insert(" ")
         case .newline:
-            commit()
-            document.insert("\n")
+            insert("\n")
         }
     }
 
-    private func commit(punctuation: String? = nil) {
-        guard !reading.isEmpty else {
-            if let punctuation { document.insert(punctuation) }
+    private func insert(_ text: String) {
+        guard commit() else { return }
+        if pending?.atCapacity == true { _ = position(document.context) }
+        let start = pending?.target ?? document.context
+        expectChange(from: start, to: start.inserting(text))
+        document.insert(text)
+    }
+
+    private func modify(_ direction: FlickDirection?) {
+        guard let last = reading.last else {
+            defer { lastCommit = nil }
+            if direction == nil, let commit = undoableCommit { undo(commit) }
             return
         }
-        let surface = selectedCandidate ?? candidates.first ?? reading
-        if let first = candidates.first {
-            store.update { [reading] in $0.record(reading: reading, surface: surface, corrected: surface != first) }
+        guard let replacement = KanaModifier.replacement(for: last, direction: direction),
+              replacement != last else { return }
+        if candidates.isEmpty { rememberMark() }
+        reading.removeLast()
+        reading.append(replacement)
+        readingCursor += replacement.utf16.count - last.utf16.count
+        updateReading()
+    }
+
+    private func undo(_ commit: Commit) {
+        guard let confirmed = commit.confirmed else { return }
+        pending = PendingDocumentChange(origin: confirmed, target: commit.context, undoing: (commit.text, commit.reading))
+        for _ in commit.text { document.deleteBackward() }
+        if let id = commit.recordID { store.undoRecord(id) }
+        context = commit.context
+        reading = commit.reading
+        readingCursor = commit.cursor
+        conversion = .restored
+        document.mark(reading, cursor: readingCursor)
+    }
+
+    @discardableResult
+    private func commit(punctuation: String? = nil, undoable: Bool = false) -> Bool {
+        guard !reading.isEmpty else {
+            lastCommit = nil
+            return true
         }
-        reset()
-        if let punctuation { document.mark(surface + punctuation) }
+        let observed = document.context
+        guard let previous = position(observed) else { return false }
+        let surface = marked
+        let text = punctuation.map { surface + $0 } ?? surface
+        let record = candidates.first.map {
+            store.record(reading: reading, surface: surface, corrected: surface != $0)
+        }
+        let original = reading
+        let cursor = readingCursor
+        let target = previous.inserting(text)
+        let showsCommit = observed.left?.hasSuffix(text) == true && previous.matches(observed, marking: text)
+        expectChange(from: showsCommit ? previous : observed, to: target)
+        clearReading()
+        if punctuation != nil { document.mark(text) }
         document.commit()
+        if undoable {
+            lastCommit = Commit(reading: original, cursor: cursor, text: text, context: previous,
+                                recordID: record, restoreGeneration: store.restoreGeneration)
+        }
+        return true
     }
 
     private func reset() {
+        isTrackingCursor = false
+        pending = nil
+        clearReading()
+    }
+
+    private func clearReading() {
         clearCandidates()
+        replacedMarks.removeAll(keepingCapacity: true)
+        lastCommit = nil
         reading = ""
         readingCursor = 0
         context = nil
@@ -292,8 +522,8 @@ final class KeyboardSession {
         let previous = conversion
         conversion = .idle
         switch previous {
-        case .idle: break
-        case .waiting: timer?.cancel()
+        case .idle, .restored: break
+        case .waiting, .waitingForCursor: timer?.cancel()
         case let .running(task): task.cancel()
         }
     }
@@ -309,15 +539,18 @@ final class KeyboardSession {
 
     func revertToReading() {
         guard !reading.isEmpty else { return }
+        if case .restored = conversion { return }
         updateReading()
     }
 
     private func updateReading(immediate: Bool = false) {
         let shouldWait = !reading.isEmpty && !immediate && conversionEnabled
+        if !candidates.isEmpty { rememberMark() }
         clearCandidates(rearming: shouldWait)
         document.mark(reading, cursor: readingCursor)
         if reading.isEmpty {
             context = nil
+            replacedMarks.removeAll(keepingCapacity: true)
             document.commit()
         } else if immediate {
             convert()
@@ -328,8 +561,21 @@ final class KeyboardSession {
     }
 
     private func convert() {
-        guard conversionEnabled, let converter, let context, !reading.isEmpty else { return }
+        guard conversionEnabled, let converter, !reading.isEmpty else { return }
+        if pending != nil, position(document.context) == nil { return }
+        if let pending {
+            guard pending.timedOut else {
+                cancelConversion()
+                conversion = .waitingForCursor
+                timer?.arm(milliseconds: 50)
+                return
+            }
+            context = DocumentContext(left: nil, selection: nil, right: nil,
+                                      documentIdentifier: pending.target.documentIdentifier)
+        }
+        guard let context else { return }
         let wasConverted = !candidates.isEmpty
+        if wasConverted { rememberMark() }
         clearCandidates()
         if wasConverted { document.mark(reading, cursor: readingCursor) }
         let input = ConversionRequest(reading: reading, left: context.left ?? "",
@@ -373,6 +619,7 @@ final class KeyboardSession {
         } else {
             choices.insert(reading, at: 0)
         }
+        if choices[0] != marked { rememberMark() }
         self.candidates = choices
         self.inference = inference
         document.mark(choices[0])

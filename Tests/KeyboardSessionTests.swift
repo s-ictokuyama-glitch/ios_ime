@@ -91,7 +91,32 @@ private final class Document: KeyboardDocument {
     var marked = ""
     var right = "右"
     var text: String { left + marked + right }
-    var context: DocumentContext { .init(left: left, selection: nil, right: right) }
+    var selected: String?
+    var hidesContext = false
+    var contextLimit: Int?
+    var pendingLeft: String?
+    var pendingRight: String?
+    var identifier = UUID()
+    var context: DocumentContext {
+        let visible = pendingLeft ?? left
+        let before = contextLimit.map { String(visible.suffix($0)) } ?? visible
+        let following = pendingRight ?? right
+        let after = contextLimit.map { String(following.prefix($0)) } ?? following
+        return .init(left: hidesContext ? nil : before, selection: selected,
+                     right: hidesContext ? nil : after, documentIdentifier: identifier)
+    }
+
+    func moveCursor(byUTF16Offset offset: Int) {
+        let text = left + right
+        let units = text.utf16
+        let next = min(units.count, max(0, left.utf16.count + offset))
+        guard let cursor = String.Index(units.index(units.startIndex, offsetBy: next), within: text) else {
+            Issue.record("移動先が文字の途中です。UTF-16 の移動量は \(offset)")
+            return
+        }
+        left = String(text[..<cursor])
+        right = String(text[cursor...])
+    }
 
     func mark(_ text: String, cursor: Int) {
         #expect(cursor == text.utf16.count)
@@ -644,6 +669,1085 @@ private final class ManualTimer: ConversionTimer {
         if let deadline, now >= deadline {
             self.deadline = nil
             onFire?()
+        }
+    }
+}
+
+extension KeyboardSessionTests {
+    @Test func modifierCyclesOnlyTheLastKanaAndCanChooseEachForm() {
+        let ha = FlickKey.japanese[1][2]
+        let document = Document()
+        let session = KeyboardSession(document: document)
+        session.press(.flick(ka, nil))
+        session.press(.flick(ha, nil))
+        for expected in ["かば", "かぱ", "かは"] {
+            session.press(.modify(nil))
+            #expect(document.marked == expected)
+        }
+        session.press(.modify(.right))
+        #expect(document.marked == "かぱ")
+        session.press(.modify(.left))
+        #expect(document.marked == "かば")
+        session.press(.modify(.top))
+        #expect(document.marked == "かば")
+        session.press(.modify(.bottom))
+        #expect(document.marked == "かは")
+        session.press(.flick(FlickKey.japanese[1][0], .top))
+        for expected in ["かはづ", "かはっ", "かはつ"] {
+            session.press(.modify(nil))
+            #expect(document.marked == expected)
+        }
+        session.press(.flick(FlickKey.japanese[2][1], nil))
+        session.press(.modify(.top))
+        #expect(document.marked == "かはつゃ")
+        session.press(.flick(wa, nil))
+        session.press(.modify(nil))
+        #expect(document.marked == "かはつゃゎ")
+        session.press(.flick(FlickKey.japanese[0][0], .top))
+        for expected in ["ゔ", "ぅ", "う"] {
+            session.press(.modify(nil))
+            #expect(document.marked == "かはつゃゎ" + expected)
+        }
+        #expect(document.left == "左")
+    }
+
+    @Test func modifierCancelsOldInferenceAndWaitsFromTheEdit() async {
+        let document = Document()
+        let converter = Converter()
+        let timer = ManualTimer()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        session.press(.flick(ka, nil))
+        await converter.duringNextRefinement { session.press(.modify(.left)) }
+        session.press(.convert)
+        await session.waitForConversion()
+        #expect(document.marked == "が")
+        #expect(session.stage == .input)
+        timer.advance(179)
+        #expect(await converter.requests.count == 1)
+        timer.advance(1)
+        await session.waitForConversion()
+        #expect(await converter.requests.map(\.reading) == ["か", "が"])
+    }
+
+    @Test func undoRemovesExactlyOneCommitIncludingAnyPunctuation() async throws {
+        for ending in [KeyboardSession.Key.commit, .flick(FlickKey.japanese[3][1], nil),
+                       .flick(FlickKey.japanese[3][1], .left), .flick(FlickKey.japanese[3][1], .top),
+                       .flick(FlickKey.japanese[3][1], .right)] {
+            let document = Document()
+            let timer = ManualTimer()
+            let session = KeyboardSession(document: document, converter: Converter(), timer: timer)
+            let storage = MemoryStorage()
+            try await session.openStorage(shared: nil, local: storage)
+            await convertKana(session)
+            session.press(.select("香奈"))
+            session.press(ending)
+            #expect(session.canUndo)
+            #expect(session.personal.conversionCount == 1)
+            #expect(session.personal.corrections.last?.surface == "香奈")
+            try await session.flush()
+            session.press(.modify(nil))
+            #expect(!session.canUndo)
+            #expect(document.left == "左")
+            #expect(document.right == "右")
+            #expect(document.marked == "かな")
+            #expect(session.reading == "かな")
+            #expect(session.candidates.isEmpty)
+            timer.advance(360)
+            await session.waitForConversion()
+            #expect(document.marked == "かな")
+            #expect(session.personal.conversionCount == 0)
+            #expect(session.personal.corrections.isEmpty)
+            try await session.flush()
+            let next = KeyboardSession(document: Document())
+            try await next.openStorage(shared: nil, local: storage)
+            #expect(next.personal.conversionCount == 0)
+            #expect(next.personal.corrections.isEmpty)
+            #expect(next.personal.unigrams.isEmpty)
+        }
+    }
+
+    @Test(.enabled(if: FileManager.default.fileExists(atPath: ".assets/Q5_K_M.gguf")))
+    func undoAfterRealFlickCorrectionRestoresTheTypedReading() async {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let converter = OnDeviceConverter(
+            dictionary: root.appendingPathComponent("Engine/Vendor/dic/Dictionary"),
+            weight: root.appendingPathComponent(".assets/Q5_K_M.gguf"),
+            associations: root.appendingPathComponent(".assets/Associations.bin")
+        )
+        let document = Document()
+        document.left = "一眼レフカメラで撮った"
+        document.right = ""
+        let timer = ManualTimer()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        session.press(.flick(FlickKey.japanese[0][2], .left))
+        session.press(.flick(FlickKey.japanese[0][2], .left))
+        session.press(.flick(wa, .top))
+        timer.advance(180)
+        await session.waitForConversion()
+        #expect(document.marked == "写真")
+        #expect(session.readingHighlight?.text == "し│しん")
+        session.press(.flick(FlickKey.japanese[3][1], .left))
+        #expect(document.left == "一眼レフカメラで撮った写真。")
+        session.press(.modify(nil))
+        #expect(document.left == "一眼レフカメラで撮った")
+        #expect(document.marked == "ししん")
+        #expect(session.readingHighlight == nil)
+    }
+
+    @Test func undoRestoresKanaAfterAnExplicitMultiScalarEmoji() async {
+        let document = Document()
+        document.left = "既存👩🏽‍💻"
+        let session = KeyboardSession(document: document, converter: EmojiConverter())
+        await convertKana(session)
+        session.press(.select("候補👩🏽‍💻"))
+        session.press(.commit)
+        #expect(document.text == "既存👩🏽‍💻候補👩🏽‍💻右")
+        session.press(.modify(nil))
+        #expect(document.marked == "かな")
+        #expect(document.text == "既存👩🏽‍💻かな右")
+        session.press(.delete)
+        #expect(document.text == "既存👩🏽‍💻か右")
+    }
+
+    @Test func undoOnlyAppliesToTheLastVisibleCommitAtTheSameCursor() {
+        for condition in 0...5 {
+            let document = Document()
+            let session = KeyboardSession(document: document)
+            session.press(.flick(ka, nil))
+            session.press(.commit)
+            #expect(session.canUndo)
+            switch condition {
+            case 0: document.left += "外"
+            case 1: document.right = "別"
+            case 2: document.selected = "対象"
+            case 3: document.hidesContext = true
+            case 4: document.identifier = UUID()
+            default:
+                session.documentWillChange()
+                document.left = "別か"
+                session.documentDidChange()
+            }
+            let original = document.text
+            session.press(.modify(nil))
+            #expect(!session.canUndo)
+            #expect(document.text == original)
+            #expect(document.marked.isEmpty)
+        }
+    }
+
+    @Test func undoDoesNotSurviveTheNextAction() {
+        for action in [KeyboardSession.Key.space, .newline, .delete, .layout(.alphabet),
+                       .literal("(^_^)"), .flick(na, nil), .flick(FlickKey.japanese[3][1], .top)] {
+            let document = Document()
+            let session = KeyboardSession(document: document)
+            session.press(.flick(ka, nil))
+            session.press(.flick(FlickKey.japanese[3][1], .right))
+            #expect(session.canUndo)
+            session.press(action)
+            #expect(!session.canUndo)
+        }
+        let document = Document()
+        let session = KeyboardSession(document: document)
+        session.press(.flick(ka, nil))
+        session.press(.commit)
+        session.press(.modify(nil))
+        #expect(document.marked == "か")
+        session.press(.modify(nil))
+        #expect(document.marked == "が")
+        #expect(document.left == "左")
+    }
+
+    @Test func undoAcceptsAClippedContextAndAHostThatCatchesUpAfterCommit() {
+        let document = Document()
+        document.left = "初めの文と次の文"
+        document.contextLimit = 5
+        let session = KeyboardSession(document: document)
+        session.press(.flick(ka, nil))
+        session.press(.flick(na, nil))
+        session.press(.commit)
+        #expect(session.canUndo)
+        session.press(.modify(nil))
+        #expect(document.marked == "かな")
+        #expect(document.left == "初めの文と次の文")
+        document.pendingLeft = document.left
+        session.press(.commit)
+        document.pendingLeft = nil
+        #expect(session.canUndo)
+        session.press(.modify(nil))
+        #expect(document.marked == "かな")
+        #expect(document.left == "初めの文と次の文")
+    }
+
+    @Test func undoRestoresAnEvictedWordAndTheEntireCorrectionHistory() async throws {
+        let document = Document()
+        let session = KeyboardSession(document: document, converter: Converter())
+        for i in 0..<512 {
+            let text = "語" + String(i)
+            try session.register(reading: "かな", surface: text)
+            await convertKana(session)
+            session.press(.select(text))
+            session.press(.commit)
+            try session.unregister(reading: "かな", surface: text)
+        }
+        let baseline = session.personal
+        await convertKana(session)
+        session.press(.select("香奈"))
+        session.press(.commit)
+        #expect(session.personal.unigrams["語0"] == nil)
+        session.press(.modify(nil))
+        #expect(session.personal == baseline)
+        #expect(document.marked == "かな")
+    }
+
+    @Test func undoRequiresTheWholeCommitButDoesNotRequireAnExtraPrefix() {
+        for limit in [1, 2, 10] {
+            let document = Document()
+            document.contextLimit = limit
+            document.left = "初め"
+            document.selected = "古い値"
+            let session = KeyboardSession(document: document)
+            session.press(.flick(ka, nil))
+            document.selected = nil
+            session.press(.flick(na, nil))
+            session.press(.commit)
+            #expect(session.canUndo == (limit >= 2))
+            session.press(.modify(nil))
+            #expect(document.left == (limit >= 2 ? "初め" : "初めかな"))
+            #expect(document.marked == (limit >= 2 ? "かな" : ""))
+        }
+    }
+
+    @Test func undoReplaysAgainstLoadedStatisticsAndStopsAtARestore() async throws {
+        let original = KeyboardSession(document: Document(), converter: Converter())
+        await convertKana(original)
+        original.press(.select("香奈"))
+        original.press(.commit)
+        let baseline = try await original.backup()
+        for undoBeforeLoad in [true, false] {
+            let storage = MemoryStorage(baseline)
+            let store = PersonalStore(waitForStorage: true)
+            let document = Document()
+            let session = KeyboardSession(document: document, converter: Converter(), store: store)
+            await convertKana(session)
+            session.press(.select("加奈"))
+            session.press(.commit)
+            if undoBeforeLoad { session.press(.modify(nil)) }
+            try await session.openStorage(shared: nil, local: storage)
+            if !undoBeforeLoad { session.press(.modify(nil)) }
+            #expect(session.personal == original.personal)
+            #expect(document.marked == "かな")
+            session.press(.convert)
+            await session.waitForConversion()
+            session.press(.commit)
+            #expect(session.canUndo)
+            let other = KeyboardSession(document: Document(), store: store)
+            try await other.restore(baseline)
+            #expect(!session.canUndo)
+            let before = document.text
+            session.press(.modify(nil))
+            #expect(document.text == before)
+            #expect(session.personal == original.personal)
+        }
+    }
+
+    @Test func heldSpaceAllowsCursorMovementThenReadsBothSides() async {
+        let document = Document()
+        document.left = "左👨‍👩‍👧‍👦なか"
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter)
+        session.moveCursor(by: -1)
+        #expect(document.right == "右")
+        session.beginTrackpad()
+        #expect(session.isTrackingCursor)
+        session.press(.flick(ka, nil))
+        session.press(.space)
+        session.press(.delete)
+        session.moveCursor(by: -3)
+        session.moveCursor(by: 1)
+        session.endTrackpad()
+        #expect(!session.isTrackingCursor)
+        #expect(document.text == "左👨‍👩‍👧‍👦なか右")
+        #expect(document.left == "左👨‍👩‍👧‍👦")
+        await convertKana(session)
+        let request = await converter.requests.last
+        #expect(request?.left == "左👨‍👩‍👧‍👦")
+        #expect(request?.right == "なか右")
+    }
+
+    @Test func movingWhileRefiningCommitsOnceWithoutASpace() async {
+        let document = Document()
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter)
+        await converter.duringNextRefinement {
+            session.beginTrackpad()
+            session.moveCursor(by: -1)
+            session.endTrackpad()
+        }
+        await convertKana(session)
+        #expect(document.text == "左加奈右")
+        #expect(document.right == "奈右")
+        #expect(!session.canUndo)
+        #expect(session.reading.isEmpty)
+        #expect(session.candidates.isEmpty)
+        await convertKana(session)
+        let request = await converter.requests.last
+        #expect(request?.left == "左加")
+        #expect(request?.right == "奈右")
+    }
+
+    @Test func verticalCursorMovementKeepsTheColumnAcrossExplicitLineBreaks() {
+        let document = Document()
+        document.left = "千葉\n東京"
+        document.right = "都\n大阪市"
+        let session = KeyboardSession(document: document)
+        session.beginTrackpad()
+        session.moveCursorByLine(down: false)
+        #expect(document.left == "千葉")
+        session.moveCursorByLine(down: true)
+        #expect(document.left == "千葉\n東京")
+        session.moveCursorByLine(down: true)
+        #expect(document.right == "市")
+        session.endTrackpad()
+        #expect(document.text == "千葉\n東京都\n大阪市")
+    }
+
+    @Test func delayedCursorNotificationDoesNotConvertWithTheOldContext() async {
+        let document = Document()
+        let converter = Converter()
+        let timer = ManualTimer()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        document.left = "海を眺める"
+        document.pendingLeft = document.left
+        document.pendingRight = document.right
+        session.beginTrackpad()
+        session.moveCursor(by: -3)
+        session.endTrackpad()
+        session.press(.flick(ka, nil))
+        session.press(.flick(na, nil))
+        timer.advance(180)
+        await session.waitForConversion()
+        #expect(await converter.requests.isEmpty)
+        #expect(document.marked == "かな")
+        session.documentWillChange()
+        document.pendingLeft = nil
+        document.pendingRight = nil
+        session.documentDidChange()
+        await session.waitForConversion()
+        let request = await converter.requests.last
+        #expect(request?.left == "海を")
+        #expect(request?.right == "眺める右")
+        #expect(document.marked == "仮名")
+    }
+
+    @Test func delayedCommitNotificationAllowsTheImmediatelyFollowingUndo() {
+        let document = Document()
+        let session = KeyboardSession(document: document)
+        session.press(.flick(ka, nil))
+        document.pendingLeft = "左"
+        session.press(.commit)
+        session.documentWillChange()
+        document.pendingLeft = nil
+        session.documentDidChange()
+        #expect(session.canUndo)
+        session.press(.modify(nil))
+        #expect(document.left == "左")
+        #expect(document.marked == "か")
+    }
+
+    @Test func delayedUndoNotificationsKeepTheRestoredReadingButRejectAnExternalEdit() async {
+        for includesMark in [true, false] {
+            let document = Document()
+            let timer = ManualTimer()
+            let converter = Converter()
+            let session = KeyboardSession(document: document, converter: converter, timer: timer)
+            await convertKana(session)
+            session.press(.flick(FlickKey.japanese[3][1], .left))
+            #expect(document.left == "左仮名。")
+            document.pendingLeft = document.left
+            session.press(.modify(nil))
+            for next in ["左仮名", "左仮", includesMark ? "左かな" : "左"] {
+                session.documentWillChange()
+                document.pendingLeft = next
+                session.documentDidChange()
+                #expect(session.reading == "かな")
+                #expect(session.candidates.isEmpty)
+            }
+            timer.advance(400)
+            await session.waitForConversion()
+            #expect(await converter.requests.count == 1)
+            session.press(.flick(ka, nil))
+            #expect(document.marked == "かなか")
+            session.documentWillChange()
+            document.pendingLeft = "別の場所"
+            session.documentDidChange()
+            #expect(session.reading.isEmpty)
+        }
+    }
+
+    @Test func undoAcceptsAMarkAlreadyVisibleInAClippedLeftContext() {
+        let document = Document()
+        document.left = "ABCDEFG"
+        document.contextLimit = 5
+        let session = KeyboardSession(document: document)
+        session.press(.flick(ka, nil))
+        session.press(.flick(na, nil))
+        document.pendingLeft = document.left + document.marked
+        session.press(.commit)
+        document.pendingLeft = nil
+        #expect(session.canUndo)
+        session.press(.modify(nil))
+        #expect(document.left == "ABCDEFG")
+        #expect(document.marked == "かな")
+    }
+
+    @Test func aClippedDeletionDoesNotConfirmAnIdenticalCommit() {
+        let document = Document()
+        document.left = "XYZAB"
+        document.contextLimit = 5
+        let session = KeyboardSession(document: document)
+        session.press(.flick(ka, nil))
+        session.press(.flick(na, nil))
+        session.press(.flick(FlickKey.japanese[3][1], .left))
+        document.pendingLeft = document.left
+        session.press(.modify(nil))
+        session.press(.commit)
+        #expect(document.left == "XYZABかな")
+        session.documentWillChange()
+        document.pendingLeft = "ZABかな"
+        session.documentDidChange()
+        #expect(!session.canUndo)
+        session.press(.modify(nil))
+        #expect(document.left == "XYZABかな")
+        #expect(document.marked.isEmpty)
+    }
+
+    @Test func anotherCommitDuringUndoAcceptsTheNewLeftContextLimit() async {
+        let document = Document()
+        document.left = "ABCDE"
+        document.contextLimit = 5
+        let session = KeyboardSession(document: document, converter: Converter(), timer: ManualTimer())
+        await convertKana(session)
+        session.press(.flick(FlickKey.japanese[3][1], .left))
+        document.pendingLeft = document.left
+        session.press(.modify(nil))
+        session.press(.flick(ka, nil))
+        session.press(.commit)
+        #expect(document.left == "ABCDEかなか")
+        session.documentWillChange()
+        document.pendingLeft = nil
+        session.documentDidChange()
+        #expect(session.canUndo)
+        session.press(.modify(nil))
+        #expect(document.left == "ABCDE")
+        #expect(document.marked == "かなか")
+    }
+
+    @Test func punctuationCommitsEvenIfTheHostStillShowsAnEarlierMark() async {
+        for converted in [false, true] {
+            let document = Document()
+            let session = KeyboardSession(document: document, converter: Converter(), timer: ManualTimer())
+            session.press(.flick(ka, nil))
+            document.pendingLeft = document.left + document.marked
+            session.press(.flick(na, nil))
+            if converted {
+                document.pendingLeft = document.left + document.marked
+                session.press(.convert)
+                await session.waitForConversion()
+            }
+            session.press(.flick(FlickKey.japanese[3][1], .left))
+            #expect(document.marked.isEmpty)
+            #expect(document.left == (converted ? "左仮名。" : "左かな。"))
+            session.documentWillChange()
+            document.pendingLeft = nil
+            session.documentDidChange()
+            #expect(session.canUndo)
+        }
+    }
+
+    @Test func aLateMarkAfterReplacementDoesNotLosePunctuationOrUndo() async {
+        for notify in [false, true] {
+            for (edit, expected, reading) in [(KeyboardSession.Key.modify(nil), "が", "が"), (.delete, "か", "か"),
+                                              (.convert, "仮名", "かな"), (.select("香奈"), "香奈", "かな")] {
+                let document = Document()
+                let converter = Converter()
+                let session = KeyboardSession(document: document, converter: converter, timer: ManualTimer())
+                switch edit {
+                case .select: await convertKana(session)
+                case .delete, .convert:
+                    session.press(.flick(ka, nil))
+                    session.press(.flick(na, nil))
+                default: session.press(.flick(ka, nil))
+                }
+                if case .convert = edit {
+                    await converter.duringNextRefinement(cancels: false) {
+                        document.pendingLeft = document.left + document.marked
+                    }
+                }
+                document.pendingLeft = document.left + document.marked
+                session.press(edit)
+                await session.waitForConversion()
+                if notify {
+                    session.documentWillChange()
+                    document.pendingLeft = document.left + document.marked
+                    session.documentDidChange()
+                }
+                session.press(.flick(FlickKey.japanese[3][1], .left))
+                document.pendingLeft = nil
+                #expect(document.left == "左" + expected + "。")
+                #expect(document.marked.isEmpty)
+                #expect(session.canUndo)
+                session.press(.modify(nil))
+                #expect(document.left == "左")
+                #expect(document.marked == reading)
+            }
+        }
+    }
+
+    @Test func consecutiveTapsSurviveALateNotificationForThePreviousReading() {
+        for limit in [nil, 5] {
+            let document = Document()
+            document.left = "ABCDE"
+            document.contextLimit = limit
+            let session = KeyboardSession(document: document)
+            session.press(.flick(ka, nil))
+            document.pendingLeft = document.left + document.marked
+            session.press(.flick(ka, nil))
+            session.documentWillChange()
+            document.pendingLeft = document.left + document.marked
+            session.documentDidChange()
+            session.press(.flick(ka, nil))
+            #expect(document.marked == "かかか")
+            session.press(.flick(na, nil))
+            session.documentWillChange()
+            document.pendingLeft = document.left + "かかか"
+            session.documentDidChange()
+            #expect(session.reading == "かかかな")
+            session.documentWillChange()
+            document.pendingLeft = document.left + "かか"
+            session.documentDidChange()
+            #expect(session.reading.isEmpty)
+        }
+    }
+
+    @Test func repeatedModifiersAcceptTheFirstOrIntermediateMarkUntilCommit() {
+        for notifications in [[], ["左ば"], ["左ば", "左ぱ"], ["左ぱ"]] {
+            let document = Document()
+            let session = KeyboardSession(document: document)
+            session.press(.flick(FlickKey.japanese[1][2], nil))
+            document.pendingLeft = document.left + document.marked
+            session.press(.modify(nil))
+            session.press(.modify(nil))
+            #expect(document.marked == "ぱ")
+            for visible in notifications {
+                session.documentWillChange()
+                document.pendingLeft = visible
+                session.documentDidChange()
+            }
+            session.press(.flick(FlickKey.japanese[3][1], .left))
+            document.pendingLeft = nil
+            #expect(document.left == "左ぱ。")
+            #expect(session.canUndo)
+            session.press(.modify(nil))
+            #expect(document.marked == "ぱ")
+            #expect(document.left == "左")
+        }
+    }
+
+    @Test func hiddenContextDoesNotDelayEveryConversionAfterACommit() async {
+        let document = Document()
+        document.hidesContext = true
+        let timer = ManualTimer()
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        session.press(.flick(ka, nil))
+        session.press(.commit)
+        #expect(!session.canUndo)
+        for _ in 0..<128 { session.press(.literal("a")) }
+        session.press(.flick(ka, nil))
+        session.press(.flick(na, nil))
+        timer.advance(180)
+        await session.waitForConversion()
+        let request = await converter.requests.last
+        #expect(request?.left == "")
+        #expect(request?.right == "")
+        #expect(document.marked == "仮名")
+    }
+
+    @Test func aLateDigitAfterAnAcknowledgedMoveEntersTheNextLeftContext() async {
+        let document = Document()
+        document.left = "AB"
+        document.right = "CD"
+        let timer = ManualTimer()
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        session.beginTrackpad()
+        session.moveCursor(by: -1)
+        session.endTrackpad()
+        session.press(.layout(.numbers))
+        document.pendingLeft = document.left
+        session.press(.literal("7"))
+        session.press(.layout(.kana))
+        session.press(.flick(ka, nil))
+        document.pendingLeft = nil
+        timer.advance(180)
+        await session.waitForConversion()
+        #expect(await converter.requests.map(\.left) == ["A7"])
+        #expect(await converter.requests.map(\.right) == ["BCD"])
+    }
+
+    @Test func aNewDragUsesTheLastUnacknowledgedLocationAndCommit() {
+        for commitFirst in [false, true] {
+            let document = Document()
+            document.left = "甲👩🏽‍💻" + (commitFirst ? "" : "乙")
+            document.right = "丙"
+            document.pendingLeft = document.left
+            document.pendingRight = document.right
+            let session = KeyboardSession(document: document)
+            if commitFirst { session.press(.flick(ka, nil)) }
+            for _ in 0..<(commitFirst ? 1 : 2) {
+                session.beginTrackpad()
+                session.moveCursor(by: -1)
+                session.endTrackpad()
+            }
+            #expect(document.left == (commitFirst ? "甲👩🏽‍💻" : "甲"))
+            #expect(document.right == (commitFirst ? "か丙" : "👩🏽‍💻乙丙"))
+        }
+    }
+
+    @Test func digitsAndDeletionsAfterAnUnacknowledgedMoveKeepBothSides() async {
+        let document = Document()
+        document.left = "AB"
+        document.right = "CD"
+        document.pendingLeft = document.left
+        document.pendingRight = document.right
+        let timer = ManualTimer()
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        session.beginTrackpad()
+        session.moveCursor(by: -1)
+        session.endTrackpad()
+        session.press(.layout(.numbers))
+        session.press(.literal("7"))
+        session.press(.literal("8"))
+        session.press(.delete)
+        session.press(.layout(.kana))
+        document.pendingLeft = nil
+        document.pendingRight = nil
+        session.press(.flick(ka, nil))
+        timer.advance(180)
+        await session.waitForConversion()
+        #expect(await converter.requests.map(\.left) == ["A7"])
+        #expect(await converter.requests.map(\.right) == ["BCD"])
+    }
+
+    @Test func replacingASelectionAllowsUndoOnlyAfterAcknowledgement() {
+        for external in [false, true] {
+            let document = Document()
+            document.selected = "置換対象"
+            let session = KeyboardSession(document: document)
+            session.press(.flick(ka, nil))
+            session.press(.flick(na, nil))
+            if external { document.selected = "別の選択" }
+            document.pendingLeft = document.left
+            session.press(.flick(FlickKey.japanese[3][1], .left))
+            #expect(!session.canUndo)
+            session.documentWillChange()
+            document.selected = nil
+            document.pendingLeft = nil
+            session.documentDidChange()
+            #expect(document.left == (external ? "左" : "左かな。"))
+            #expect(session.canUndo == !external)
+            session.press(.modify(nil))
+            #expect(document.left == "左")
+            if !external { #expect(document.marked == "かな") }
+        }
+    }
+
+    @Test func clippedIntermediatePositionsKeepTheLastDragAndReading() async {
+        for step in [-1, 1] {
+            for dragging in [false, true] {
+                let document = Document()
+                document.contextLimit = 5
+                document.left = "ABCDEFG"
+                document.right = "HIJKLMN"
+                document.pendingLeft = document.left
+                document.pendingRight = document.right
+                let converter = Converter()
+                let timer = ManualTimer()
+                let session = KeyboardSession(document: document, converter: converter, timer: timer)
+                session.beginTrackpad()
+                session.moveCursor(by: step)
+                let intermediate = (document.left, document.right)
+                session.moveCursor(by: step)
+                if !dragging {
+                    session.endTrackpad()
+                    session.press(.flick(ka, nil))
+                    timer.advance(180)
+                }
+                session.documentWillChange()
+                (document.pendingLeft, document.pendingRight) = intermediate
+                session.documentDidChange()
+                #expect(session.isTrackingCursor == dragging)
+                if dragging {
+                    session.endTrackpad()
+                    session.press(.flick(ka, nil))
+                    timer.advance(180)
+                }
+                await session.waitForConversion()
+                #expect(session.reading == "か")
+                #expect(await converter.requests.isEmpty)
+                session.documentWillChange()
+                document.pendingLeft = nil
+                document.pendingRight = nil
+                session.documentDidChange()
+                await session.waitForConversion()
+                #expect(await converter.requests.map(\.left) == [step < 0 ? "ABCDE" : "EFGHI"])
+                #expect(await converter.requests.map(\.right) == [step < 0 ? "FGHIJ" : "JKLMN"])
+            }
+        }
+    }
+
+    @Test func aChangedInputFieldCancelsTrackingAndAcceptsTheNextKey() {
+        for started in [false, true] {
+            let document = Document()
+            let session = KeyboardSession(document: document)
+            session.press(.flick(ka, nil))
+            if started { session.beginTrackpad() }
+            document.identifier = UUID()
+            if started { session.moveCursor(by: -1) }
+            else { session.beginTrackpad() }
+            #expect(!session.isTrackingCursor)
+            session.press(.flick(na, nil))
+            #expect(document.marked == "な")
+        }
+    }
+
+    @Test func intermediateCursorNotificationsNeverReplaceTheFinalPosition() async {
+        for whileDragging in [true, false] {
+            let document = Document()
+            let converter = Converter()
+            let timer = ManualTimer()
+            let session = KeyboardSession(document: document, converter: converter, timer: timer)
+            document.left = "ABCDEF"
+            document.right = "XYZ"
+            document.pendingLeft = document.left
+            document.pendingRight = document.right
+            session.beginTrackpad()
+            session.moveCursor(by: -1)
+            session.moveCursor(by: -1)
+            if !whileDragging {
+                session.endTrackpad()
+                session.press(.flick(ka, nil))
+                timer.advance(180)
+            }
+            session.documentWillChange()
+            document.pendingLeft = "ABCDE"
+            document.pendingRight = "FXYZ"
+            session.documentDidChange()
+            if whileDragging {
+                session.endTrackpad()
+                session.press(.flick(ka, nil))
+                timer.advance(180)
+            }
+            await session.waitForConversion()
+            #expect(await converter.requests.isEmpty)
+            #expect(session.reading == "か")
+            session.documentWillChange()
+            document.pendingLeft = "ABCDか"
+            document.pendingRight = nil
+            session.documentDidChange()
+            await session.waitForConversion()
+            #expect(session.reading == "か")
+            #expect(await converter.requests.map(\.left) == ["ABCD"])
+            #expect(await converter.requests.map(\.right) == ["EFXYZ"])
+        }
+    }
+
+    @Test func aMissingCursorNotificationDoesNotBlockInputOrUseTheOldPosition() async {
+        let document = Document()
+        let converter = Converter()
+        let timer = ManualTimer()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        document.pendingLeft = document.left
+        document.pendingRight = document.right
+        session.beginTrackpad()
+        session.moveCursor(by: -1)
+        session.endTrackpad()
+        session.press(.flick(ka, nil))
+        timer.advance(180)
+        timer.advance(50)
+        await session.waitForConversion()
+        #expect(session.reading == "か")
+        #expect(await converter.requests.map(\.left) == [""])
+        #expect(await converter.requests.map(\.right) == [""])
+        session.documentWillChange()
+        document.pendingLeft = nil
+        document.pendingRight = nil
+        session.documentDidChange()
+        await session.waitForConversion()
+        #expect(await converter.requests.map(\.right) == ["", "左右"])
+        #expect(session.reading == "か")
+        session.press(.flick(na, nil))
+        #expect(document.marked == "かな")
+    }
+
+    @Test func commitBeforeCursorNotificationCanBeUndoneAtTheDestinationOnly() {
+        let document = Document()
+        document.left = "ABCDEF"
+        document.right = "XYZ"
+        document.pendingLeft = document.left
+        document.pendingRight = document.right
+        let session = KeyboardSession(document: document)
+        session.beginTrackpad()
+        session.moveCursor(by: -2)
+        session.endTrackpad()
+        session.press(.flick(ka, nil))
+        session.press(.commit)
+        #expect(!session.canUndo)
+        session.documentWillChange()
+        document.pendingLeft = nil
+        document.pendingRight = nil
+        session.documentDidChange()
+        #expect(session.canUndo)
+        session.press(.modify(nil))
+        #expect(session.reading == "か")
+        #expect(document.left == "ABCD")
+        #expect(document.right == "EFXYZ")
+        #expect(document.marked == "か")
+    }
+
+    @Test func movementAcknowledgedWhileStartingConversionUsesBothSides() async {
+        let document = Document()
+        let timer = ManualTimer()
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter, timer: timer)
+        document.pendingLeft = document.left
+        document.pendingRight = document.right
+        session.beginTrackpad()
+        session.moveCursor(by: 1)
+        session.endTrackpad()
+        session.press(.flick(ka, nil))
+        timer.advance(180)
+        timer.advance(50)
+        session.documentWillChange()
+        document.pendingLeft = nil
+        document.pendingRight = nil
+        session.documentDidChange()
+        await session.waitForConversion()
+        #expect(await converter.requests.map(\.left) == ["左右"])
+        #expect(await converter.requests.map(\.right) == [""])
+    }
+
+    @Test func outOfOrderNotificationsOfSeveralMovesKeepTheReadingAndUndo() async {
+        for earlyCommit in [false, true] {
+            let document = Document()
+            document.left = "ABCDEF"
+            document.right = "XYZ"
+            document.pendingLeft = document.left
+            document.pendingRight = document.right
+            let timer = ManualTimer()
+            let converter = Converter()
+            let session = KeyboardSession(document: document, converter: converter, timer: timer)
+            session.beginTrackpad()
+            for _ in 0..<3 { session.moveCursor(by: -1) }
+            session.endTrackpad()
+            session.press(.flick(ka, nil))
+            if earlyCommit {
+                session.press(.commit)
+            } else {
+                timer.advance(180)
+                timer.advance(50)
+                await session.waitForConversion()
+            }
+            for (left, right) in [("ABCDE", "FXYZ"), ("ABCD", "EFXYZ"), ("ABCDE", "FXYZ")] {
+                session.documentWillChange()
+                document.pendingLeft = left
+                document.pendingRight = right
+                session.documentDidChange()
+                #expect(!session.canUndo)
+            }
+            session.documentWillChange()
+            document.pendingLeft = nil
+            document.pendingRight = nil
+            session.documentDidChange()
+            if earlyCommit {
+                #expect(session.canUndo)
+                session.press(.modify(nil))
+            } else {
+                await session.waitForConversion()
+                #expect(await converter.requests.map(\.left) == ["", "ABC"])
+                #expect(await converter.requests.map(\.right) == ["", "DEFXYZ"])
+            }
+            #expect(session.reading == "か")
+            #expect(document.left == "ABC")
+        }
+    }
+
+    @Test func identicalAdjacentCharactersDoNotDisguiseAnOldCursorPosition() async {
+        let document = Document()
+        document.left = "かかか"
+        document.right = "かか"
+        document.pendingLeft = document.left
+        document.pendingRight = document.right
+        let converter = Converter()
+        let session = KeyboardSession(document: document, converter: converter)
+        session.beginTrackpad()
+        session.moveCursor(by: -1)
+        session.endTrackpad()
+        session.press(.flick(ka, nil))
+        session.press(.convert)
+        await session.waitForConversion()
+        #expect(await converter.requests.isEmpty)
+        session.documentWillChange()
+        document.pendingLeft = nil
+        document.pendingRight = nil
+        session.documentDidChange()
+        await session.waitForConversion()
+        #expect(await converter.requests.map(\.left) == ["かか"])
+        #expect(await converter.requests.map(\.right) == ["かかか"])
+    }
+
+    @Test func twoVerticalMovesUseTheProjectedColumnDuringProxyLag() {
+        let document = Document()
+        document.left = "東京\n大\n神"
+        document.right = "戸市"
+        document.pendingLeft = document.left
+        document.pendingRight = document.right
+        let session = KeyboardSession(document: document)
+        session.beginTrackpad()
+        let anchor = session.dragTrackpad(from: .zero, to: CGPoint(x: -5, y: -78))
+        #expect(anchor == CGPoint(x: 0, y: -72))
+        session.endTrackpad()
+        #expect(document.left == "東")
+        #expect(document.right == "京\n大\n神戸市")
+    }
+
+    @Test func switchingLayoutsKeepsTheDocumentAndCorrections() async {
+        for alphabet in AlphabetLayout.allCases {
+            let converter = Converter()
+            let document = Document()
+            let session = KeyboardSession(document: document, converter: converter)
+            session.setAlphabetLayout(alphabet)
+            await convertKana(session)
+            session.press(.select("香奈"))
+            session.press(.layout(.alphabet))
+            #expect(session.layout == .alphabet)
+            #expect(!session.canUndo)
+            #expect(document.marked.isEmpty)
+            session.press(.literal("iOS"))
+            session.press(.layout(.numbers))
+            session.press(.literal("17"))
+            session.press(.layout(.kana))
+            #expect(document.left == "左香奈iOS17")
+            await convertKana(session)
+            let last = await converter.requests.last
+            #expect(last?.left == "左香奈iOS17")
+            #expect(last?.right == "右")
+            #expect(last?.corrections.last?.surface == "香奈")
+            #expect(session.personal.conversionCount == 1)
+        }
+    }
+
+    @Test func theVisibleKeysEnterKanaNumbersFacesAndBothAlphabets() throws {
+        let document = Document()
+        let session = KeyboardSession(document: document)
+        func tap(_ x: Double, _ y: Double, _ direction: FlickDirection? = nil, shifted: Bool = false) throws {
+            let point = CGPoint(x: x, y: y)
+            let matches = session.page.keys.filter { $0.bounds.contains(point) }
+            try #require(matches.count == 1)
+            session.press(matches[0].cap, flick: direction, shifted: shifted)
+        }
+        try tap(3, 0.5)
+        try tap(3, 0.5)
+        try tap(5, 0.5)
+        try tap(1, 2.5, .left)
+        #expect(document.marked == "ああが")
+        try tap(9, 3.5)
+        #expect(document.left == "左ああが")
+        try tap(1, 2.5)
+        #expect(document.marked == "ああが")
+        try tap(1, 1.5)
+        #expect(document.left == "左ああが(^_^)")
+        try tap(1, 0.5, .right)
+        #expect(session.page == .numbers)
+        try tap(1, 0.5)
+        #expect(session.page == .kana)
+        try tap(1, 0.5)
+        #expect(session.page == .qwerty)
+        try tap(0.5, 0.5, shifted: true)
+        try tap(2.5, 0.5)
+        try tap(7.7, 3.5, .top)
+        try tap(0.5, 3.5)
+        #expect(session.page == .numbers)
+        try tap(5, 0.5, .left)
+        try tap(3, 0.5)
+        try tap(5, 3.5)
+        try tap(5, 3.5)
+        try tap(9, 0.5)
+        try tap(7, 3.5, .right)
+        try tap(1, 0.5)
+        #expect(session.page == .kana)
+        session.setAlphabetLayout(.twelveKey)
+        try tap(1, 0.5)
+        #expect(session.page == .twelveKey)
+        try tap(5, 0.5, .top, shifted: true)
+        try tap(7, 2.5, .right)
+        try tap(9, 1.5)
+        try tap(9, 2.5)
+        #expect(document.left == "左ああが(^_^)Qe@¥10/Cz \n")
+        try tap(1, 0.5, .right)
+        #expect(session.page == .numbers)
+        try tap(1, 0.5)
+        #expect(session.page == .kana)
+        try tap(5, 3.5)
+        try tap(7, 3.5, .top)
+        #expect(document.left.hasSuffix("わ？"))
+    }
+
+    @Test func eachKeyboardPageHasDistinctKeysAndAllCharacters() {
+        let document = Document()
+        let session = KeyboardSession(document: document)
+        for (mode, style) in [(KeyboardLayout.kana, AlphabetLayout.qwerty), (.numbers, .qwerty),
+                              (.alphabet, .qwerty), (.alphabet, .twelveKey)] {
+            session.setAlphabetLayout(style)
+            session.press(.layout(mode))
+            var letters = Set<Character>()
+            var globeCount = 0
+            for (index, slot) in session.page.keys.enumerated() {
+                #expect(slot.bounds.minX >= 0 && slot.bounds.maxX <= 10.0001)
+                #expect(slot.bounds.minY >= 0 && slot.bounds.maxY <= 4)
+                for other in session.page.keys.prefix(index) {
+                    let overlap = slot.bounds.intersection(other.bounds)
+                    #expect(overlap.isNull || overlap.width * overlap.height < 0.0001)
+                }
+                if case .globe = slot.cap { globeCount += 1 }
+                if case let .literal(key) = slot.cap {
+                    letters.formUnion(key.center + key.alternatives)
+                }
+            }
+            #expect(globeCount == 1)
+            if mode == .alphabet { #expect(Set("abcdefghijklmnopqrstuvwxyz").isSubset(of: letters)) }
+            if mode == .numbers { #expect(Set("0123456789.¥/%+×").isSubset(of: letters)) }
+        }
+    }
+
+    @Test func alphabetLayoutSurvivesRestartAndOlderBackupsStillOpen() async throws {
+        let storage = MemoryStorage()
+        let session = KeyboardSession(document: Document())
+        try await session.openStorage(shared: nil, local: storage)
+        session.setAlphabetLayout(.twelveKey)
+        try await session.flush()
+        let next = KeyboardSession(document: Document())
+        try await next.openStorage(shared: nil, local: storage)
+        #expect(next.personal.alphabetLayout == .twelveKey)
+        let bytes = try await next.backup()
+        var fields = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        fields.removeValue(forKey: "alphabetLayout")
+        try await next.restore(JSONSerialization.data(withJSONObject: fields))
+        #expect(next.personal.alphabetLayout == nil)
+        fields["alphabetLayout"] = -1
+        await #expect(throws: (any Error).self) {
+            try await next.restore(JSONSerialization.data(withJSONObject: fields))
         }
     }
 }

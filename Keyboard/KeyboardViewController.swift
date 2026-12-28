@@ -14,7 +14,7 @@ private struct InputDocument: KeyboardDocument {
     var context: DocumentContext {
         let proxy = owner.textDocumentProxy
         return DocumentContext(left: proxy.documentContextBeforeInput, selection: proxy.selectedText,
-                               right: proxy.documentContextAfterInput)
+                               right: proxy.documentContextAfterInput, documentIdentifier: proxy.documentIdentifier)
     }
 
     func mark(_ text: String, cursor: Int) {
@@ -31,6 +31,10 @@ private struct InputDocument: KeyboardDocument {
 
     func deleteBackward() {
         owner.textDocumentProxy.deleteBackward()
+    }
+
+    func moveCursor(byUTF16Offset offset: Int) {
+        owner.textDocumentProxy.adjustTextPosition(byCharacterOffset: offset)
     }
 }
 
@@ -65,7 +69,8 @@ final class KeyboardViewController: UIInputViewController {
     private let choices = CandidateScrollView()
     private let candidateRow = UIStackView()
     private let convertButton = UIButton(type: .system)
-    private let commitButton = UIButton(type: .system)
+    private lazy var panel = KeyboardPanel(owner: self)
+    private let toolbar = UIStackView()
     private var documentID: UUID?
     private var session: KeyboardSession?
     private var sendingKey = false
@@ -95,47 +100,17 @@ final class KeyboardViewController: UIInputViewController {
             settings.show(session: session, fullAccess: hasFullAccess)
         }, for: .touchUpInside)
         settings.onSelect = { [weak self] model in self?.changeModel(model) }
-        settings.onDelay = { [weak self] in self?.refresh() }
+        settings.onSettingChanged = { [weak self] in self?.refresh() }
         settings.onRestore = { [weak self] source in
             guard let self else { return }
             if session !== source { session?.revertToReading() }
             changeModel(source.personal.model)
         }
         let convert = button("変換", key: .convert, control: convertButton)
-        let toolbar = UIStackView(arrangedSubviews: [choices, convert, gear])
+        for item in [choices, convert, gear] { toolbar.addArrangedSubview(item) }
         toolbar.spacing = 6
 
-        let globe = UIButton(type: .system)
-        globe.setImage(UIImage(systemName: "globe"), for: .normal)
-        globe.accessibilityLabel = "キーボードを切り替え"
-        globe.addTarget(self, action: #selector(handleInputModeList(from:with:)), for: .allTouchEvents)
-
-        let actions = [
-            button("削除", key: .delete),
-            button("空白", key: .space),
-            button("確定", key: .commit, control: commitButton),
-            button("改行", key: .newline)
-        ]
-        let rows = UIStackView()
-        rows.axis = .vertical
-        rows.spacing = 6
-        rows.distribution = .fillEqually
-        for (keys, action) in zip(FlickKey.japanese, actions) {
-            let row = UIStackView()
-            row.spacing = 6
-            row.distribution = .fillEqually
-            if keys.count == 2 { row.addArrangedSubview(globe) }
-            for key in keys {
-                let control = FlickButton(key: key) { [weak self] direction in
-                    self?.press(.flick(key, direction))
-                }
-                row.addArrangedSubview(control)
-            }
-            row.addArrangedSubview(action)
-            rows.addArrangedSubview(row)
-        }
-
-        let keyboard = UIStackView(arrangedSubviews: [readingBar.view, toolbar, rows])
+        let keyboard = UIStackView(arrangedSubviews: [readingBar.view, toolbar, panel])
         keyboard.axis = .vertical
         keyboard.spacing = 4
         keyboard.translatesAutoresizingMaskIntoConstraints = false
@@ -164,6 +139,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        panel.prepareFeedback(fullAccess: hasFullAccess)
         updateDocument()
         Task { [weak self] in
             _ = await Self.startup.result
@@ -204,6 +180,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     override func viewWillDisappear(_ animated: Bool) {
+        panel.reset()
+        panel.prepareFeedback(fullAccess: false)
         settings.hide()
         if documentID == textDocumentProxy.documentIdentifier {
             press(.commit)
@@ -220,6 +198,7 @@ final class KeyboardViewController: UIInputViewController {
         guard documentID != id else { return }
         documentID = id
         session?.detach()
+        panel.reset()
         settings.hide()
         session = KeyboardSession(document: InputDocument(owner: self), converter: Self.converter, store: Self.storage)
         session?.setConversionEnabled(conversionReady)
@@ -252,9 +231,37 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func press(_ key: KeyboardSession.Key) {
+        operate { $0.press(key) }
+    }
+
+    func press(_ key: Keycap, flick: FlickDirection?, shifted: Bool) {
+        operate { $0.press(key, flick: flick, shifted: shifted) }
+    }
+
+    func beginTrackpad() -> Bool {
+        operate { $0.beginTrackpad() }
+        return session?.isTrackingCursor == true
+    }
+
+    func dragTrackpad(from anchor: CGPoint, to point: CGPoint) -> CGPoint? {
         updateDocument()
+        guard let session, session.isTrackingCursor else { return nil }
         sendingKey = true
-        session?.press(key)
+        defer { sendingKey = false }
+        let next = session.dragTrackpad(from: anchor, to: point)
+        return session.isTrackingCursor ? next : nil
+    }
+
+    func endTrackpad() {
+        session?.endTrackpad()
+        refresh()
+    }
+
+    private func operate(_ action: (KeyboardSession) -> Void) {
+        updateDocument()
+        guard let session else { return }
+        sendingKey = true
+        action(session)
         sendingKey = false
         refresh()
     }
@@ -263,8 +270,8 @@ final class KeyboardViewController: UIInputViewController {
         let text = session?.reading ?? ""
         readingBar.show(session)
         convertButton.isEnabled = !text.isEmpty && conversionReady
-        commitButton.isEnabled = !text.isEmpty
-        commitButton.backgroundColor = text.isEmpty ? .systemFill : .systemBlue
+        if let session { panel.show(session) }
+        toolbar.isUserInteractionEnabled = session?.isTrackingCursor != true
         let candidates = session?.candidates ?? []
         if session?.pressedCandidate != nil { return }
         if candidates.isEmpty, candidateRow.arrangedSubviews.isEmpty { return }
@@ -294,10 +301,11 @@ final class KeyboardViewController: UIInputViewController {
 
     private func button(_ title: String, key: KeyboardSession.Key, control: UIButton = UIButton(type: .system)) -> UIButton {
         control.setTitle(title, for: .normal)
-        control.setTitleColor(control === commitButton ? .white : .label, for: .normal)
+        control.setTitleColor(.label, for: .normal)
         control.titleLabel?.font = .systemFont(ofSize: 16, weight: .medium)
         control.backgroundColor = .systemFill
         control.layer.cornerRadius = 7
+        control.addAction(UIAction { [weak self] _ in self?.panel.feedback() }, for: .touchDown)
         control.addAction(UIAction { [weak self] _ in self?.press(key) }, for: .touchUpInside)
         return control
     }
