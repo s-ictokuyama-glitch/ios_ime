@@ -137,7 +137,9 @@ struct FlickWords {
             let lower = start(row)
             let upper = start(row + 1)
             guard lower < upper, upper <= bytes.count else { return nil }
-            return String(validating: bytes[lower..<upper], as: UTF8.self)
+            let encoded = bytes[lower..<upper]
+            let word = String(decoding: encoded, as: UTF8.self)
+            return word.utf8.elementsEqual(encoded) ? word : nil
         }
     }
 }

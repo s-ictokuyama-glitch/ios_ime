@@ -1,5 +1,9 @@
 """Exercise the released engine through its two public evaluation paths."""
+from pathlib import Path
+from shutil import copyfile
 import subprocess
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from evaluate import BINARY, CACHE, DICTIONARY, STANDARD, convert, datasets, mck_match
 
@@ -62,6 +66,25 @@ def check_context(weight):
         raise ValueError("discarded corrections still affect the order of candidates")
     check_replay(convert(replay_inputs(1), weight, replay=True))
     print(weight.name, "context, correction records and session replay passed")
+
+
+def check_invalid_word():
+    with TemporaryDirectory() as directory:
+        index = Path(directory) / "Associations.bin"
+        copyfile(CACHE / index.name, index)
+        words = (CACHE / "FlickWords.bin").read_bytes()
+        target = "バス".encode()
+        index.with_name("FlickWords.bin").write_bytes(words.replace(target, b"\xff" + target[1:]))
+        with patch("evaluate.ASSOCIATIONS", index):
+            broken, intact = convert([
+                {"id": "invalid", "reading": "はす", "left": "駅前の停留所で待つ路線"},
+                {"id": "valid", "reading": "きよう", "left": "昨日の翌日は"},
+            ])
+    if ("correctedReading" in broken or "correctionOffset" in broken
+            or any("\ufffd" in word for word in broken["candidates"])
+            or intact.get("correctedReading") != "きょう" or intact["candidates"][0] != "今日"):
+        raise ValueError(f"invalid UTF-8 must only suppress the affected correction: {broken}, {intact}")
+    print("Invalid UTF-8 skipped, valid correction preserved")
 
 
 def check_flicks():
@@ -130,6 +153,7 @@ if __name__ == "__main__":
     for model in (STANDARD, CACHE / "Q8_0.gguf", CACHE / "v3.2.gguf"):
         check_context(model)
     check_flicks()
+    check_invalid_word()
     long_reading = "あ" * 54
     row, = convert([{"id": "long", "reading": long_reading}], replay=True)
     if len(row["strokesNS"]) != len(long_reading) or row["commitNS"] < row["contextNS"]:
